@@ -1,969 +1,1722 @@
--- PIRUKISX Debug Panel
--- LocalScript para Roblox Studio.
--- O preview usa elementos fictícios e não procura nem altera outros jogadores.
+-- PIRUKISX urban_reload v1
+-- Solara V3
+--
+-- F4: minimizar/restaurar painel
+-- F5: alternar ESP
+-- F6: alternar aim visível
+-- Aim visível: segure botão direito
+--
+-- Configurações JSON: workspace/RedlineConfigs no Solara.
+-- Ícone: pitoco.png; se o caminho OneDrive falhar, coloque o arquivo
+-- na pasta workspace do Solara.
 
 local Players = game:GetService("Players")
-local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
 
-local player = Players.LocalPlayer
-local playerGui = player:WaitForChild("PlayerGui")
+local LocalPlayer = Players.LocalPlayer
+local env = (type(getgenv) == "function" and getgenv()) or _G
 
-local COLORS = {
-    Background = Color3.fromRGB(13, 14, 18),
-    Rail = Color3.fromRGB(10, 11, 15),
-    Panel = Color3.fromRGB(19, 21, 27),
-    Card = Color3.fromRGB(24, 27, 34),
-    Active = Color3.fromRGB(31, 35, 44),
-    Border = Color3.fromRGB(42, 47, 58),
-    Text = Color3.fromRGB(233, 237, 244),
-    Muted = Color3.fromRGB(132, 140, 154),
-    Accent = Color3.fromRGB(42, 185, 235),
-    Off = Color3.fromRGB(63, 68, 80),
-}
+if type(env.__PIRUKISX_CLEANUP) == "function" then
+    pcall(env.__PIRUKISX_CLEANUP)
+end
 
-local defaults = {
-    BoxEnabled = true,
-    SkeletonEnabled = true,
-    TracerEnabled = true,
-    FovEnabled = true,
+local defaultConfig = {
+    EspEnabled = true,
+    EspBoxes = true,
+    EspSkeleton = true,
+    EspNames = true,
+    EspHealth = true,
+    EspDistance = true,
+    EspTracers = false,
+    EspTeamCheck = true,
+    EspMaxDistance = 1500,
 
-    BoxThickness = 2,
-    SkeletonThickness = 2,
-    TracerThickness = 2,
-    FovThickness = 2,
-    FovRadius = 90,
-
-    EspColor = Color3.fromRGB(42, 185, 235),
-    FovColor = Color3.fromRGB(255, 85, 95),
     EspRainbow = false,
-    FovRainbow = false,
+    EspRainbowSpeed = 0.5,
+    EspColorR = 235,
+    EspColorG = 42,
+    EspColorB = 55,
+
+    AimEnabled = true,
+    AimShowFov = true,
+    AimTeamCheck = true,
+    AimVisibleCheck = false,
+    AimPart = "Head",
+    AimFov = 140,
+    AimSmooth = 0,
+    AimMaxDistance = 1500,
+    AimFovColorR = 235,
+    AimFovColorG = 42,
+    AimFovColorB = 55,
+    AimFovRainbow = false,
+    AimFovRainbowSpeed = 0.5,
+    AimFovThickness = 1.5,
+
+    EspSkeletonThickness = 1.5,
+    EspBoxThickness = 1.5,
+    EspTracerThickness = 1.5,
 }
 
-local config = {}
-for key, value in pairs(defaults) do
-    config[key] = value
+local config = table.clone(defaultConfig)
+
+local running = true
+local aimHeld = false
+local uiVisible = true
+local connections = {}
+local drawings = {}
+local espObjects = {}
+local espErrors = {}
+local frameErrorReported = false
+local configRefreshers = {}
+local tabs = {}
+local pages = {}
+local activeTab = "ESP"
+
+local RED = Color3.fromRGB(39, 184, 238)
+local DARK_RED = Color3.fromRGB(27, 105, 138)
+local PANEL = Color3.fromRGB(14, 15, 19)
+local ROW = Color3.fromRGB(24, 26, 32)
+local TEXT = Color3.fromRGB(230, 233, 240)
+local MUTED = Color3.fromRGB(116, 121, 134)
+local GREEN = Color3.fromRGB(87, 208, 155)
+
+local R15_BONES = {
+    { "Head", "UpperTorso" },
+    { "UpperTorso", "LowerTorso" },
+
+    { "UpperTorso", "LeftUpperArm" },
+    { "LeftUpperArm", "LeftLowerArm" },
+    { "LeftLowerArm", "LeftHand" },
+
+    { "UpperTorso", "RightUpperArm" },
+    { "RightUpperArm", "RightLowerArm" },
+    { "RightLowerArm", "RightHand" },
+
+    { "LowerTorso", "LeftUpperLeg" },
+    { "LeftUpperLeg", "LeftLowerLeg" },
+    { "LeftLowerLeg", "LeftFoot" },
+
+    { "LowerTorso", "RightUpperLeg" },
+    { "RightUpperLeg", "RightLowerLeg" },
+    { "RightLowerLeg", "RightFoot" },
+}
+
+local R6_BONES = {
+    { "Head", "Torso" },
+    { "Torso", "Left Arm" },
+    { "Torso", "Right Arm" },
+    { "Torso", "Left Leg" },
+    { "Torso", "Right Leg" },
+}
+
+local function connect(signal, callback)
+    local connection = signal:Connect(callback)
+    table.insert(connections, connection)
+    return connection
 end
 
-local controls = {}
-
-local previousGui = playerGui:FindFirstChild("PIRUKISXDebugPanel")
-if previousGui then
-    previousGui:Destroy()
-end
-
-local previousSettings = playerGui:FindFirstChild("PIRUKISXDebugSettings")
-if previousSettings then
-    previousSettings:Destroy()
-end
-
-local settingsFolder = Instance.new("Folder")
-settingsFolder.Name = "PIRUKISXDebugSettings"
-settingsFolder.Parent = playerGui
-
-local settingsChanged = Instance.new("BindableEvent")
-settingsChanged.Name = "SettingsChanged"
-settingsChanged.Parent = settingsFolder
-
-local function publishSettings()
-    for key, value in pairs(config) do
-        settingsFolder:SetAttribute(key, value)
+local function removeDrawing(drawing)
+    if drawing then
+        pcall(function()
+            drawing:Remove()
+        end)
     end
-
-    settingsChanged:Fire(config)
 end
 
-local function addCorner(object, radius)
-    local item = Instance.new("UICorner")
-    item.CornerRadius = UDim.new(0, radius or 8)
-    item.Parent = object
-    return item
+local function setDrawingVisible(drawing, visible)
+    if drawing then
+        pcall(function()
+            drawing.Visible = visible
+        end)
+    end
 end
 
-local function addStroke(object, color, thickness)
-    local item = Instance.new("UIStroke")
-    item.Color = color or COLORS.Border
-    item.Thickness = thickness or 1
-    item.Parent = object
-    return item
-end
-
-local function makeLabel(parent, text, size, position, textSize, color, font)
-    local item = Instance.new("TextLabel")
-    item.BackgroundTransparency = 1
-    item.Size = size
-    item.Position = position
-    item.Font = font or Enum.Font.Gotham
-    item.Text = text
-    item.TextSize = textSize or 12
-    item.TextColor3 = color or COLORS.Text
-    item.TextXAlignment = Enum.TextXAlignment.Left
-    item.TextYAlignment = Enum.TextYAlignment.Center
-    item.Parent = parent
-    return item
-end
-
-local gui = Instance.new("ScreenGui")
-gui.Name = "PIRUKISXDebugPanel"
-gui.ResetOnSpawn = false
-gui.IgnoreGuiInset = true
-gui.DisplayOrder = 50
-gui.Parent = playerGui
-
-local main = Instance.new("Frame")
-main.Name = "Main"
-main.AnchorPoint = Vector2.new(0.5, 0.5)
-main.Position = UDim2.fromScale(0.5, 0.5)
-main.Size = UDim2.fromOffset(1040, 640)
-main.BackgroundColor3 = COLORS.Background
-main.BorderSizePixel = 0
-main.Parent = gui
-addCorner(main, 10)
-addStroke(main, COLORS.Border, 1)
-
-local scale = Instance.new("UIScale")
-scale.Parent = main
-
-local function updateScale()
-    local camera = workspace.CurrentCamera
-    if not camera then
+local function hideObjects(objects)
+    if not objects then
         return
     end
 
-    local viewport = camera.ViewportSize
-    scale.Scale = math.clamp(
-        math.min((viewport.X - 24) / 1040, (viewport.Y - 24) / 640),
-        0.55,
-        1
+    for key, value in pairs(objects) do
+        if key == "skeletonLines" then
+            for _, line in ipairs(value) do
+                setDrawingVisible(line, false)
+            end
+        else
+            setDrawingVisible(value, false)
+        end
+    end
+end
+
+local function destroyObjects(objects)
+    if not objects then
+        return
+    end
+
+    for key, value in pairs(objects) do
+        if key == "skeletonLines" then
+            for _, line in ipairs(value) do
+                removeDrawing(line)
+            end
+        else
+            removeDrawing(value)
+        end
+    end
+end
+
+local function cleanup()
+    if not running then
+        return
+    end
+
+    running = false
+    aimHeld = false
+
+    local hookState = env.__PIRUKISX_SILENT_HOOK
+    if hookState then
+        hookState.config = { SilentEnabled = false }
+    end
+
+    for _, connection in ipairs(connections) do
+        pcall(function()
+            connection:Disconnect()
+        end)
+    end
+    table.clear(connections)
+
+    for _, objects in pairs(espObjects) do
+        destroyObjects(objects)
+    end
+    table.clear(espObjects)
+
+    for _, drawing in ipairs(drawings) do
+        removeDrawing(drawing)
+    end
+    table.clear(drawings)
+
+    if env.__PIRUKISX_GUI then
+        pcall(function()
+            env.__PIRUKISX_GUI:Destroy()
+        end)
+    end
+
+    env.__PIRUKISX_GUI = nil
+    env.__PIRUKISX_CLEANUP = nil
+end
+
+env.__PIRUKISX_CLEANUP = cleanup
+
+local function makeDrawing(kind)
+    local drawing = Drawing.new(kind)
+    drawing.Visible = false
+    table.insert(drawings, drawing)
+    return drawing
+end
+
+local fovCircle = makeDrawing("Circle")
+fovCircle.Color = RED
+fovCircle.Thickness = 1.5
+fovCircle.Filled = false
+fovCircle.Transparency = 0.9
+
+local function rgbColor(r, g, b)
+    return Color3.fromRGB(
+        math.clamp(math.floor(r + 0.5), 0, 255),
+        math.clamp(math.floor(g + 0.5), 0, 255),
+        math.clamp(math.floor(b + 0.5), 0, 255)
     )
 end
 
-updateScale()
+local function getEspColor()
+    if config.EspRainbow then
+        local speed = math.clamp(config.EspRainbowSpeed, 0.1, 2)
+        return Color3.fromHSV((time() * speed) % 1, 1, 1)
+    end
 
-local camera = workspace.CurrentCamera
-if camera then
-    camera:GetPropertyChangedSignal("ViewportSize"):Connect(updateScale)
+    return rgbColor(config.EspColorR, config.EspColorG, config.EspColorB)
 end
 
--- Cabeçalho
-local header = Instance.new("Frame")
-header.Name = "Header"
-header.Size = UDim2.new(1, 0, 0, 52)
-header.BackgroundColor3 = COLORS.Panel
-header.BorderSizePixel = 0
-header.Parent = main
-addCorner(header, 10)
+local function getRoot(character)
+    if not character then
+        return nil
+    end
 
-local headerCover = Instance.new("Frame")
-headerCover.Position = UDim2.new(0, 0, 1, -10)
-headerCover.Size = UDim2.new(1, 0, 0, 10)
-headerCover.BackgroundColor3 = COLORS.Panel
-headerCover.BorderSizePixel = 0
-headerCover.Parent = header
+    return character:FindFirstChild("HumanoidRootPart")
+        or character:FindFirstChild("UpperTorso")
+        or character:FindFirstChild("Torso")
+end
 
-local logoMark = Instance.new("Frame")
-logoMark.Position = UDim2.new(0, 18, 0.5, -10)
-logoMark.Size = UDim2.fromOffset(20, 20)
-logoMark.BackgroundColor3 = COLORS.Accent
-logoMark.BorderSizePixel = 0
-logoMark.Parent = header
-addCorner(logoMark, 6)
+local function getAliveHumanoid(character)
+    if not character then
+        return nil
+    end
 
-makeLabel(
-    header,
-    "PIRUKISX  /  DEBUG PANEL",
-    UDim2.new(0, 280, 1, 0),
-    UDim2.new(0, 48, 0, 0),
-    14,
-    COLORS.Text,
-    Enum.Font.GothamBold
-)
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if humanoid and humanoid.Health > 0 then
+        return humanoid
+    end
 
-local headerHint = makeLabel(
-    header,
-    "VISUALS SETTINGS",
-    UDim2.new(0, 220, 1, 0),
-    UDim2.new(1, -265, 0, 0),
-    10,
-    COLORS.Muted,
-    Enum.Font.GothamMedium
-)
-headerHint.TextXAlignment = Enum.TextXAlignment.Right
+    return nil
+end
 
-local minimizeButton = Instance.new("TextButton")
-minimizeButton.Size = UDim2.fromOffset(34, 30)
-minimizeButton.Position = UDim2.new(1, -44, 0.5, -15)
-minimizeButton.BackgroundColor3 = COLORS.Card
-minimizeButton.BorderSizePixel = 0
-minimizeButton.Font = Enum.Font.GothamBold
-minimizeButton.Text = "—"
-minimizeButton.TextSize = 16
-minimizeButton.TextColor3 = COLORS.Text
-minimizeButton.Parent = header
-addCorner(minimizeButton, 7)
+local function isSameTeam(player, enabled)
+    return enabled
+        and LocalPlayer.Team ~= nil
+        and player.Team ~= nil
+        and player.Team == LocalPlayer.Team
+end
 
-local restoreButton = Instance.new("TextButton")
-restoreButton.Name = "RestoreButton"
-restoreButton.AnchorPoint = Vector2.new(0, 0.5)
-restoreButton.Position = UDim2.new(0, 18, 0.5, 0)
-restoreButton.Size = UDim2.fromOffset(52, 52)
-restoreButton.BackgroundColor3 = COLORS.Panel
-restoreButton.BorderSizePixel = 0
-restoreButton.Font = Enum.Font.GothamBold
-restoreButton.Text = "PX"
-restoreButton.TextSize = 16
-restoreButton.TextColor3 = COLORS.Accent
-restoreButton.Visible = false
-restoreButton.Parent = gui
-addCorner(restoreButton, 14)
-addStroke(restoreButton, COLORS.Accent, 1)
+local function ensureEspObjects(player)
+    if espObjects[player] then
+        return espObjects[player]
+    end
 
-minimizeButton.MouseButton1Click:Connect(function()
-    main.Visible = false
-    restoreButton.Visible = true
-end)
+    local objects = {
+        boxOutline = makeDrawing("Square"),
+        box = makeDrawing("Square"),
+        name = makeDrawing("Text"),
+        distance = makeDrawing("Text"),
+        healthBack = makeDrawing("Square"),
+        healthFill = makeDrawing("Square"),
+        headCircle = makeDrawing("Circle"),
+        tracer = makeDrawing("Line"),
+        skeletonLines = {},
+    }
 
-restoreButton.MouseButton1Click:Connect(function()
-    main.Visible = true
-    restoreButton.Visible = false
-end)
+    objects.boxOutline.Color = Color3.fromRGB(0, 0, 0)
+    objects.boxOutline.Thickness = 3
+    objects.boxOutline.Filled = false
 
--- Arrastar pela barra superior
-do
-    local dragging = false
-    local startPointer
-    local startPosition
+    objects.box.Color = RED
+    objects.box.Thickness = 1.5
+    objects.box.Filled = false
 
-    header.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1
-            or input.UserInputType == Enum.UserInputType.Touch then
-            dragging = true
-            startPointer = input.Position
-            startPosition = main.Position
-        end
+    objects.name.Color = TEXT
+    objects.name.Size = 13
+    objects.name.Center = true
+    objects.name.Outline = true
+    objects.name.OutlineColor = Color3.fromRGB(0, 0, 0)
+
+    objects.distance.Color = TEXT
+    objects.distance.Size = 12
+    objects.distance.Center = true
+    objects.distance.Outline = true
+    objects.distance.OutlineColor = Color3.fromRGB(0, 0, 0)
+
+    objects.healthBack.Color = Color3.fromRGB(0, 0, 0)
+    objects.healthBack.Filled = true
+    objects.healthFill.Filled = true
+
+    objects.headCircle.Color = RED
+    objects.headCircle.Thickness = 1.5
+    objects.headCircle.Filled = false
+
+    objects.tracer.Color = RED
+    objects.tracer.Thickness = 1.5
+
+    for index = 1, #R15_BONES do
+        local line = makeDrawing("Line")
+        line.Color = RED
+        line.Thickness = 1.5
+        objects.skeletonLines[index] = line
+    end
+
+    espObjects[player] = objects
+    return objects
+end
+
+local function projectCharacterBounds(camera, character)
+    local ok, boxCFrame, boxSize = pcall(function()
+        return character:GetBoundingBox()
     end)
 
-    UserInputService.InputChanged:Connect(function(input)
-        if not dragging then
+    if not ok or not boxCFrame or not boxSize then
+        return nil
+    end
+
+    local half = boxSize * 0.5
+    local minX, minY = math.huge, math.huge
+    local maxX, maxY = -math.huge, -math.huge
+
+    for xSign = -1, 1, 2 do
+        for ySign = -1, 1, 2 do
+            for zSign = -1, 1, 2 do
+                local localCorner = Vector3.new(
+                    half.X * xSign,
+                    half.Y * ySign,
+                    half.Z * zSign
+                )
+                local worldCorner = boxCFrame:PointToWorldSpace(localCorner)
+                local projected = camera:WorldToViewportPoint(worldCorner)
+
+                if projected.Z <= 0.05
+                    or projected.X ~= projected.X
+                    or projected.Y ~= projected.Y
+                then
+                    return nil
+                end
+
+                minX = math.min(minX, projected.X)
+                minY = math.min(minY, projected.Y)
+                maxX = math.max(maxX, projected.X)
+                maxY = math.max(maxY, projected.Y)
+            end
+        end
+    end
+
+    local width = maxX - minX
+    local height = maxY - minY
+
+    if width < 2 or height < 4 or width > 3000 or height > 3000 then
+        return nil
+    end
+
+    local viewport = camera.ViewportSize
+    if maxX < 0 or minX > viewport.X or maxY < 0 or minY > viewport.Y then
+        return nil
+    end
+
+    return minX, minY, maxX, maxY
+end
+
+local function updateSkeleton(objects, camera, character, humanoid)
+    local bones = humanoid.RigType == Enum.HumanoidRigType.R15 and R15_BONES or R6_BONES
+    local lineIndex = 0
+
+    for _, bone in ipairs(bones) do
+        lineIndex += 1
+
+        local line = objects.skeletonLines[lineIndex]
+        local firstPart = character:FindFirstChild(bone[1])
+        local secondPart = character:FindFirstChild(bone[2])
+
+        if firstPart and secondPart
+            and firstPart:IsA("BasePart")
+            and secondPart:IsA("BasePart")
+        then
+            local first = camera:WorldToViewportPoint(firstPart.Position)
+            local second = camera:WorldToViewportPoint(secondPart.Position)
+
+            if first.Z > 0 and second.Z > 0 then
+                line.From = Vector2.new(first.X, first.Y)
+                line.To = Vector2.new(second.X, second.Y)
+                line.Visible = true
+            else
+                line.Visible = false
+            end
+        else
+            line.Visible = false
+        end
+    end
+
+    for index = lineIndex + 1, #objects.skeletonLines do
+        objects.skeletonLines[index].Visible = false
+    end
+
+    local head = character:FindFirstChild("Head")
+    if not head or not head:IsA("BasePart") then
+        objects.headCircle.Visible = false
+        return
+    end
+
+    local center = camera:WorldToViewportPoint(head.Position)
+    local edge = camera:WorldToViewportPoint(
+        head.Position + camera.CFrame.RightVector * (head.Size.X * 0.5)
+    )
+
+    if center.Z <= 0 or edge.Z <= 0 then
+        objects.headCircle.Visible = false
+        return
+    end
+
+    local radius = math.clamp(
+        (Vector2.new(center.X, center.Y) - Vector2.new(edge.X, edge.Y)).Magnitude,
+        2,
+        50
+    )
+
+    objects.headCircle.Position = Vector2.new(center.X, center.Y)
+    objects.headCircle.Radius = radius
+    objects.headCircle.Visible = true
+end
+
+local function updateEsp(player, camera, localRoot)
+    local objects = ensureEspObjects(player)
+    local character = player.Character
+    local humanoid = getAliveHumanoid(character)
+    local root = getRoot(character)
+
+    if not config.EspEnabled
+        or not humanoid
+        or not root
+        or not localRoot
+        or isSameTeam(player, config.EspTeamCheck)
+    then
+        hideObjects(objects)
+        return
+    end
+
+    local distance = (root.Position - localRoot.Position).Magnitude
+    if distance > config.EspMaxDistance then
+        hideObjects(objects)
+        return
+    end
+
+    local espColor = getEspColor()
+    objects.box.Color = espColor
+    objects.box.Thickness = config.EspBoxThickness
+    objects.boxOutline.Thickness = config.EspBoxThickness + 2
+    objects.name.Color = espColor
+    objects.distance.Color = espColor
+    objects.healthFill.Color = espColor
+    objects.headCircle.Color = espColor
+    objects.tracer.Color = espColor
+    objects.tracer.Thickness = config.EspTracerThickness
+
+    for _, line in ipairs(objects.skeletonLines) do
+        line.Color = espColor
+        line.Thickness = config.EspSkeletonThickness
+    end
+
+    if config.EspSkeleton then
+        updateSkeleton(objects, camera, character, humanoid)
+    else
+        for _, line in ipairs(objects.skeletonLines) do
+            line.Visible = false
+        end
+        objects.headCircle.Visible = false
+    end
+
+    local minX, minY, maxX, maxY = projectCharacterBounds(camera, character)
+    if not minX then
+        hideObjects(objects)
+        return
+    end
+
+    local localScreen = camera:WorldToViewportPoint(localRoot.Position)
+    local targetScreen = camera:WorldToViewportPoint(root.Position)
+
+    objects.tracer.Visible = config.EspTracers
+        and localScreen.Z > 0
+        and targetScreen.Z > 0
+
+    if objects.tracer.Visible then
+        objects.tracer.From = Vector2.new(localScreen.X, localScreen.Y)
+        objects.tracer.To = Vector2.new(targetScreen.X, targetScreen.Y)
+    end
+
+    local width = maxX - minX
+    local height = maxY - minY
+    local position = Vector2.new(minX, minY)
+    local size = Vector2.new(width, height)
+
+    objects.boxOutline.Visible = config.EspBoxes
+    objects.box.Visible = config.EspBoxes
+    objects.boxOutline.Position = position
+    objects.boxOutline.Size = size
+    objects.box.Position = position
+    objects.box.Size = size
+
+    objects.name.Visible = config.EspNames
+    objects.name.Text = player.DisplayName ~= player.Name
+        and (player.DisplayName .. "  @" .. player.Name)
+        or player.Name
+    objects.name.Position = Vector2.new((minX + maxX) * 0.5, minY - 17)
+
+    objects.distance.Visible = config.EspDistance
+    objects.distance.Text = string.format("%d studs", math.floor(distance + 0.5))
+    objects.distance.Position = Vector2.new((minX + maxX) * 0.5, maxY + 2)
+
+    local healthRatio = math.clamp(humanoid.Health / math.max(humanoid.MaxHealth, 1), 0, 1)
+    objects.healthBack.Visible = config.EspHealth
+    objects.healthFill.Visible = config.EspHealth
+
+    if config.EspHealth then
+        objects.healthBack.Position = Vector2.new(minX - 7, minY)
+        objects.healthBack.Size = Vector2.new(4, height)
+
+        local fillHeight = height * healthRatio
+        objects.healthFill.Position = Vector2.new(minX - 6, maxY - fillHeight)
+        objects.healthFill.Size = Vector2.new(2, fillHeight)
+    end
+end
+
+local function getAimPart(character, partName)
+    if not character then
+        return nil
+    end
+
+    if partName == "HumanoidRootPart" then
+        return getRoot(character)
+    elseif partName == "UpperTorso" then
+        return character:FindFirstChild("UpperTorso")
+            or character:FindFirstChild("Torso")
+    end
+
+    return character:FindFirstChild("Head")
+end
+
+local function isVisible(targetPart, targetCharacter)
+    local localCharacter = LocalPlayer.Character
+    local camera = workspace.CurrentCamera
+    if not camera then
+        return false
+    end
+
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = localCharacter and { localCharacter } or {}
+    params.IgnoreWater = true
+
+    local origin = camera.CFrame.Position
+    local direction = targetPart.Position - origin
+    local result = workspace:Raycast(origin, direction, params)
+
+    return result == nil or result.Instance:IsDescendantOf(targetCharacter)
+end
+
+local function acquireTarget(settings, camera, center)
+    local localCharacter = LocalPlayer.Character
+    local localRoot = getRoot(localCharacter)
+    if not localRoot then
+        return nil
+    end
+
+    local bestPart = nil
+    local bestScreenDistance = settings.UseFOV and settings.FOV or math.huge
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and not isSameTeam(player, settings.TeamCheck) then
+            local character = player.Character
+            local humanoid = getAliveHumanoid(character)
+            local root = getRoot(character)
+            local part = getAimPart(character, settings.Part)
+
+            if humanoid and root and part then
+                local worldDistance = (root.Position - localRoot.Position).Magnitude
+
+                if worldDistance <= settings.MaxDistance then
+                    local projected = camera:WorldToViewportPoint(part.Position)
+
+                    if projected.Z > 0 then
+                        local screenDistance = (
+                            Vector2.new(projected.X, projected.Y) - center
+                        ).Magnitude
+
+                        local withinFov = not settings.UseFOV
+                            or screenDistance <= settings.FOV
+
+                        if withinFov and screenDistance < bestScreenDistance then
+                            local visible = not settings.WallCheck
+                                or isVisible(part, character)
+
+                            if visible then
+                                bestPart = part
+                                bestScreenDistance = screenDistance
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return bestPart
+end
+
+local function isFocused()
+    if type(isrbxactive) ~= "function" then
+        return true
+    end
+
+    local ok, active = pcall(isrbxactive)
+    return ok and active == true
+end
+
+local function roundPixel(value)
+    if value >= 0 then
+        return math.floor(value + 0.5)
+    end
+    return math.ceil(value - 0.5)
+end
+
+local function updateAim(camera)
+    if not config.AimEnabled or not aimHeld or not isFocused() then
+        return
+    end
+
+    local center = camera.ViewportSize * 0.5
+    local part = acquireTarget({
+        UseFOV = true,
+        FOV = config.AimFov,
+        MaxDistance = config.AimMaxDistance,
+        TeamCheck = config.AimTeamCheck,
+        WallCheck = config.AimVisibleCheck,
+        Part = config.AimPart,
+    }, camera, center)
+
+    if not part then
+        return
+    end
+
+    local projected = camera:WorldToViewportPoint(part.Position)
+    if projected.Z <= 0 then
+        return
+    end
+
+    local delta = Vector2.new(projected.X, projected.Y) - center
+    local smooth = math.clamp(config.AimSmooth, 0, 100) / 100
+    local amount = 0.005 + ((1 - smooth) ^ 2) * 0.995
+
+    local moveX = roundPixel(delta.X * amount)
+    local moveY = roundPixel(delta.Y * amount)
+
+    if moveX ~= 0 or moveY ~= 0 then
+        pcall(function()
+            Input.MoveMouse(moveX, moveY)
+        end)
+    end
+end
+
+local function updateFrame()
+    local camera = workspace.CurrentCamera
+    if not camera then
+        fovCircle.Visible = false
+
+        for _, objects in pairs(espObjects) do
+            hideObjects(objects)
+        end
+
+        return
+    end
+
+    local center = camera.ViewportSize * 0.5
+
+    fovCircle.Position = center
+    fovCircle.Radius = config.AimFov
+    fovCircle.Color = config.AimFovRainbow
+        and Color3.fromHSV((time() * math.clamp(config.AimFovRainbowSpeed, 0.1, 2)) % 1, 1, 1)
+        or rgbColor(config.AimFovColorR, config.AimFovColorG, config.AimFovColorB)
+    fovCircle.Thickness = config.AimFovThickness
+    fovCircle.Visible = config.AimEnabled and config.AimShowFov
+
+    local localCharacter = LocalPlayer.Character
+    local localHumanoid = getAliveHumanoid(localCharacter)
+    local localRoot = localHumanoid and getRoot(localCharacter) or nil
+    local activePlayers = {}
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            activePlayers[player] = true
+
+            local ok, err = pcall(updateEsp, player, camera, localRoot)
+            if not ok then
+                hideObjects(espObjects[player])
+
+                if not espErrors[player] then
+                    warn("[PIRUKISX] ESP falhou para " .. player.Name .. ": " .. tostring(err))
+                    espErrors[player] = true
+                end
+            else
+                espErrors[player] = nil
+            end
+        end
+    end
+
+    for player, objects in pairs(espObjects) do
+        if player.Parent ~= Players then
+            destroyObjects(objects)
+            espObjects[player] = nil
+            espErrors[player] = nil
+        elseif not activePlayers[player] then
+            hideObjects(objects)
+        end
+    end
+
+    updateAim(camera)
+end
+
+local function safeUpdateFrame()
+    local ok, err = pcall(updateFrame)
+
+    if not ok then
+        fovCircle.Visible = false
+
+        for _, objects in pairs(espObjects) do
+            hideObjects(objects)
+        end
+
+        if not frameErrorReported then
+            warn("[PIRUKISX] Loop do ESP interrompido: " .. tostring(err))
+            frameErrorReported = true
+        end
+    else
+        frameErrorReported = false
+    end
+end
+
+connect(RunService.RenderStepped, safeUpdateFrame)
+
+connect(Players.PlayerRemoving, function(player)
+    destroyObjects(espObjects[player])
+    espObjects[player] = nil
+    espErrors[player] = nil
+end)
+
+local function makeInstance(className, properties, parent)
+    local instance = Instance.new(className)
+    for key, value in pairs(properties or {}) do
+        instance[key] = value
+    end
+    instance.Parent = parent
+    return instance
+end
+
+local function addCorner(instance, radius)
+    makeInstance("UICorner", {
+        CornerRadius = UDim.new(0, radius or 8),
+    }, instance)
+end
+
+local function addStroke(instance, color, thickness, transparency)
+    makeInstance("UIStroke", {
+        Color = color or DARK_RED,
+        Thickness = thickness or 1,
+        Transparency = transparency or 0,
+    }, instance)
+end
+
+local function makeLabel(parent, text, size, color, font)
+    return makeInstance("TextLabel", {
+        BackgroundTransparency = 1,
+        Text = text,
+        TextColor3 = color or TEXT,
+        TextSize = size or 13,
+        Font = font or Enum.Font.Gotham,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Center,
+    }, parent)
+end
+
+local function makeButton(parent, text)
+    local button = makeInstance("TextButton", {
+        AutoButtonColor = false,
+        BackgroundColor3 = ROW,
+        Text = text,
+        TextColor3 = TEXT,
+        TextSize = 12,
+        Font = Enum.Font.GothamMedium,
+    }, parent)
+    addCorner(button, 7)
+    return button
+end
+
+local guiParent
+if type(gethui) == "function" then
+    local ok, result = pcall(gethui)
+    if ok and result then
+        guiParent = result
+    end
+end
+guiParent = guiParent or LocalPlayer:WaitForChild("PlayerGui")
+
+local gui = makeInstance("ScreenGui", {
+    Name = "PIRUKISX_urban_reload_v1",
+    ResetOnSpawn = false,
+    IgnoreGuiInset = true,
+    DisplayOrder = 9999,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+}, guiParent)
+env.__PIRUKISX_GUI = gui
+
+local panel = makeInstance("Frame", {
+    Name = "MainPanel",
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    Position = UDim2.new(0.5, 0, 0.5, 0),
+    Size = UDim2.fromOffset(1060, 600),
+    BackgroundColor3 = PANEL,
+    BorderSizePixel = 0,
+}, gui)
+addCorner(panel, 12)
+addStroke(panel, DARK_RED, 1.5, 0.05)
+
+local topbar = makeInstance("Frame", {
+    Name = "Topbar",
+    Size = UDim2.new(1, 0, 0, 48),
+    BackgroundColor3 = Color3.fromRGB(17, 18, 23),
+    BorderSizePixel = 0,
+}, panel)
+addCorner(topbar, 12)
+
+makeInstance("Frame", {
+    Position = UDim2.new(0, 0, 1, -2),
+    Size = UDim2.new(1, 0, 0, 2),
+    BackgroundColor3 = RED,
+    BorderSizePixel = 0,
+}, topbar)
+
+local title = makeLabel(topbar, "PIRUKISX  /  URBAN RELOAD", 13, TEXT, Enum.Font.GothamBold)
+title.Position = UDim2.fromOffset(72, 0)
+title.Size = UDim2.new(1, -220, 1, 0)
+
+local accountLabel = makeLabel(topbar, "ADMIN  ·  Never", 10, MUTED, Enum.Font.GothamMedium)
+accountLabel.Position = UDim2.new(1, -150, 0, 0)
+accountLabel.Size = UDim2.fromOffset(92, 46)
+accountLabel.TextXAlignment = Enum.TextXAlignment.Right
+
+local closeButton = makeButton(topbar, "×")
+closeButton.Size = UDim2.fromOffset(30, 28)
+closeButton.Position = UDim2.new(1, -42, 0, 9)
+closeButton.TextSize = 19
+closeButton.BackgroundColor3 = Color3.fromRGB(55, 23, 29)
+
+local minimizeButton = makeButton(topbar, "−")
+minimizeButton.Size = UDim2.fromOffset(30, 28)
+minimizeButton.Position = UDim2.new(1, -78, 0, 9)
+minimizeButton.TextSize = 18
+minimizeButton.BackgroundColor3 = Color3.fromRGB(55, 23, 29)
+
+local iconAsset
+if type(getcustomasset) == "function" then
+    for _, path in ipairs({
+        "C:\\Users\\davip\\OneDrive\\Imagens\\pitoco.png",
+        "pitoco.png",
+    }) do
+        local ok, result = pcall(getcustomasset, path)
+        if ok and type(result) == "string" and result ~= "" then
+            iconAsset = result
+            break
+        end
+    end
+end
+
+local restoreButton = makeInstance("ImageButton", {
+    Name = "PIRUKISXRestore",
+    Position = UDim2.new(0, 18, 0, 18),
+    Size = UDim2.fromOffset(54, 54),
+    BackgroundColor3 = PANEL,
+    BorderSizePixel = 0,
+    AutoButtonColor = true,
+    Image = iconAsset or "",
+    ScaleType = Enum.ScaleType.Fit,
+    Visible = false,
+    ZIndex = 100,
+}, gui)
+addCorner(restoreButton, 14)
+addStroke(restoreButton, RED, 2)
+
+local fallbackIcon = makeLabel(restoreButton, "P", 24, TEXT, Enum.Font.GothamBold)
+fallbackIcon.Size = UDim2.fromScale(1, 1)
+fallbackIcon.TextXAlignment = Enum.TextXAlignment.Center
+fallbackIcon.ZIndex = 101
+fallbackIcon.Visible = iconAsset == nil
+
+if not iconAsset then
+    warn("[PIRUKISX] pitoco.png não encontrado. Coloque-o no workspace do Solara.")
+end
+
+local function setMinimized(minimized)
+    uiVisible = not minimized
+    panel.Visible = not minimized
+    restoreButton.Visible = minimized
+end
+
+connect(minimizeButton.Activated, function()
+    setMinimized(true)
+end)
+
+connect(closeButton.Activated, function()
+    setMinimized(true)
+end)
+
+connect(restoreButton.Activated, function()
+    setMinimized(false)
+end)
+
+local rail = makeInstance("Frame", {
+    Name = "IconRail",
+    Position = UDim2.fromOffset(0, 48),
+    Size = UDim2.new(0, 54, 1, -48),
+    BackgroundColor3 = Color3.fromRGB(17, 18, 23),
+    BorderSizePixel = 0,
+}, panel)
+
+local railLogo = makeLabel(rail, "P", 22, RED, Enum.Font.GothamBlack)
+railLogo.Position = UDim2.fromOffset(0, 10)
+railLogo.Size = UDim2.new(1, 0, 0, 38)
+railLogo.TextXAlignment = Enum.TextXAlignment.Center
+
+local sidebar = makeInstance("Frame", {
+    Name = "Navigation",
+    Position = UDim2.fromOffset(54, 48),
+    Size = UDim2.new(0, 226, 1, -48),
+    BackgroundColor3 = Color3.fromRGB(18, 19, 24),
+    BorderSizePixel = 0,
+}, panel)
+
+local searchBox = makeInstance("TextBox", {
+    Name = "Search",
+    Position = UDim2.fromOffset(14, 14),
+    Size = UDim2.new(1, -28, 0, 34),
+    BackgroundColor3 = Color3.fromRGB(25, 26, 32),
+    BorderSizePixel = 0,
+    ClearTextOnFocus = false,
+    PlaceholderText = "Search",
+    PlaceholderColor3 = MUTED,
+    Text = "",
+    TextColor3 = TEXT,
+    TextSize = 12,
+    Font = Enum.Font.Gotham,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, sidebar)
+addCorner(searchBox, 6)
+makeInstance("UIPadding", { PaddingLeft = UDim.new(0, 12) }, searchBox)
+
+local navHeading = makeLabel(sidebar, "TOOLS", 10, MUTED, Enum.Font.GothamBold)
+navHeading.Position = UDim2.fromOffset(16, 60)
+navHeading.Size = UDim2.new(1, -32, 0, 22)
+
+local tabList = makeInstance("Frame", {
+    Name = "TabList",
+    Position = UDim2.fromOffset(8, 86),
+    Size = UDim2.new(1, -16, 0, 190),
+    BackgroundTransparency = 1,
+}, sidebar)
+makeInstance("UIListLayout", {
+    Padding = UDim.new(0, 5),
+    SortOrder = Enum.SortOrder.LayoutOrder,
+}, tabList)
+
+local pageHeader = makeInstance("Frame", {
+    Name = "PageHeader",
+    Position = UDim2.fromOffset(280, 48),
+    Size = UDim2.new(1, -280, 0, 48),
+    BackgroundColor3 = PANEL,
+    BorderSizePixel = 0,
+}, panel)
+local breadcrumb = makeLabel(pageHeader, "◈  ESP  /  Players", 12, TEXT, Enum.Font.GothamBold)
+breadcrumb.Position = UDim2.fromOffset(24, 0)
+breadcrumb.Size = UDim2.new(1, -48, 1, 0)
+
+local pageHolder = makeInstance("Frame", {
+    Position = UDim2.fromOffset(280, 96),
+    Size = UDim2.new(1, -280, 1, -96),
+    BackgroundTransparency = 1,
+    ClipsDescendants = true,
+}, panel)
+
+local preview = makeInstance("Frame", {
+    Name = "PreviewPanel",
+    Position = UDim2.new(0.55, 8, 0, 14),
+    Size = UDim2.new(0.45, -24, 1, -28),
+    BackgroundColor3 = Color3.fromRGB(17, 18, 23),
+    BorderSizePixel = 0,
+}, pageHolder)
+addCorner(preview, 8)
+addStroke(preview, Color3.fromRGB(37, 39, 47), 1, 0.15)
+
+local previewTitle = makeLabel(preview, "PLAYER PREVIEW", 10, MUTED, Enum.Font.GothamBold)
+previewTitle.Position = UDim2.fromOffset(18, 12)
+previewTitle.Size = UDim2.new(1, -36, 0, 22)
+
+local previewStage = makeInstance("Frame", {
+    Position = UDim2.new(0.5, -70, 0.5, -112),
+    Size = UDim2.fromOffset(140, 224),
+    BackgroundColor3 = Color3.fromRGB(22, 24, 29),
+    BorderSizePixel = 0,
+}, preview)
+addCorner(previewStage, 10)
+addStroke(previewStage, Color3.fromRGB(110, 116, 128), 1.5, 0.05)
+
+local previewAvatar = makeInstance("ImageLabel", {
+    Name = "RobloxAvatarPreview",
+    Position = UDim2.fromOffset(8, 8),
+    Size = UDim2.new(1, -16, 1, -16),
+    BackgroundTransparency = 1,
+    Image = "",
+    ScaleType = Enum.ScaleType.Fit,
+}, previewStage)
+addCorner(previewAvatar, 8)
+
+task.spawn(function()
+    for _ = 1, 8 do
+        local ok, imageUrl, isReady = pcall(function()
+            return Players:GetUserThumbnailAsync(
+                LocalPlayer.UserId,
+                Enum.ThumbnailType.AvatarThumbnail,
+                Enum.ThumbnailSize.Size420x420
+            )
+        end)
+
+        if ok and isReady and type(imageUrl) == "string" and previewAvatar.Parent then
+            previewAvatar.Image = imageUrl
             return
         end
 
-        if input.UserInputType == Enum.UserInputType.MouseMovement
-            or input.UserInputType == Enum.UserInputType.Touch then
-            local delta = input.Position - startPointer
-            main.Position = UDim2.new(
-                startPosition.X.Scale,
-                startPosition.X.Offset + delta.X,
-                startPosition.Y.Scale,
-                startPosition.Y.Offset + delta.Y
-            )
-        end
-    end)
+        task.wait(0.5)
+    end
+end)
 
-    UserInputService.InputEnded:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1
-            or input.UserInputType == Enum.UserInputType.Touch then
-            dragging = false
-        end
-    end)
-end
-
--- Trilho lateral e navegação
-local rail = Instance.new("Frame")
-rail.Position = UDim2.new(0, 0, 0, 52)
-rail.Size = UDim2.new(0, 58, 1, -52)
-rail.BackgroundColor3 = COLORS.Rail
-rail.BorderSizePixel = 0
-rail.Parent = main
-
-local railDivider = Instance.new("Frame")
-railDivider.Position = UDim2.new(1, -1, 0, 0)
-railDivider.Size = UDim2.new(0, 1, 1, 0)
-railDivider.BackgroundColor3 = COLORS.Border
-railDivider.BorderSizePixel = 0
-railDivider.Parent = rail
-
-local nav = Instance.new("Frame")
-nav.Position = UDim2.new(0, 58, 0, 52)
-nav.Size = UDim2.new(0, 190, 1, -52)
-nav.BackgroundColor3 = COLORS.Panel
-nav.BorderSizePixel = 0
-nav.Parent = main
-
-local navDivider = Instance.new("Frame")
-navDivider.Position = UDim2.new(1, -1, 0, 0)
-navDivider.Size = UDim2.new(0, 1, 1, 0)
-navDivider.BackgroundColor3 = COLORS.Border
-navDivider.BorderSizePixel = 0
-navDivider.Parent = nav
-
-makeLabel(
-    nav,
-    "CONFIGURAÇÃO",
-    UDim2.new(1, -24, 0, 30),
-    UDim2.new(0, 14, 0, 16),
-    10,
-    COLORS.Muted,
-    Enum.Font.GothamBold
-)
-
-local content = Instance.new("Frame")
-content.Name = "Content"
-content.Position = UDim2.new(0, 248, 0, 52)
-content.Size = UDim2.new(1, -248, 1, -52)
-content.BackgroundTransparency = 1
-content.Parent = main
-
-local pages = {}
-local navButtons = {}
+local previewName = makeLabel(preview, LocalPlayer.DisplayName .. "\nRoblox avatar", 11, TEXT, Enum.Font.GothamBold)
+previewName.Position = UDim2.new(0, 12, 1, -46)
+previewName.Size = UDim2.new(1, -24, 0, 38)
+previewName.TextXAlignment = Enum.TextXAlignment.Center
+previewName.TextYAlignment = Enum.TextYAlignment.Center
 
 local function makePage(name)
-    local page = Instance.new("ScrollingFrame")
-    page.Name = name
-    page.Position = UDim2.new(0, 12, 0, 10)
-    page.Size = UDim2.new(1, -310, 1, -20)
-    page.BackgroundTransparency = 1
-    page.BorderSizePixel = 0
-    page.ScrollBarThickness = 4
-    page.ScrollBarImageColor3 = COLORS.Accent
-    page.AutomaticCanvasSize = Enum.AutomaticSize.Y
-    page.CanvasSize = UDim2.new(0, 0, 0, 0)
-    page.Visible = false
-    page.Parent = content
+    local page = makeInstance("ScrollingFrame", {
+        Name = name,
+        Position = UDim2.fromOffset(12, 12),
+        Size = UDim2.new(0.55, -18, 1, -24),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ScrollBarThickness = 3,
+        ScrollBarImageColor3 = RED,
+        CanvasSize = UDim2.new(),
+        AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        Visible = false,
+    }, pageHolder)
 
-    local list = Instance.new("UIListLayout")
-    list.Padding = UDim.new(0, 10)
-    list.SortOrder = Enum.SortOrder.LayoutOrder
-    list.Parent = page
+    makeInstance("UIListLayout", {
+        Padding = UDim.new(0, 8),
+        SortOrder = Enum.SortOrder.LayoutOrder,
+    }, page)
 
-    local padding = Instance.new("UIPadding")
-    padding.PaddingTop = UDim.new(0, 2)
-    padding.PaddingBottom = UDim.new(0, 12)
-    padding.PaddingLeft = UDim.new(0, 2)
-    padding.PaddingRight = UDim.new(0, 8)
-    padding.Parent = page
+    makeInstance("UIPadding", {
+        PaddingTop = UDim.new(0, 2),
+        PaddingBottom = UDim.new(0, 10),
+        PaddingLeft = UDim.new(0, 2),
+        PaddingRight = UDim.new(0, 5),
+    }, page)
 
     pages[name] = page
     return page
 end
 
-local visualsPage = makePage("Visuals")
-local aimPage = makePage("Aim")
-local configPage = makePage("Config")
-
-local function selectPage(name)
-    for pageName, page in pairs(pages) do
-        page.Visible = pageName == name
-    end
-
-    for pageName, button in pairs(navButtons) do
-        local selected = pageName == name
-        button.BackgroundColor3 = selected and COLORS.Active or COLORS.Panel
-        button.TextColor3 = selected and COLORS.Accent or COLORS.Muted
-    end
-
-    headerHint.Text = string.upper(name) .. " SETTINGS"
+local function addSection(parent, text)
+    local label = makeLabel(parent, text, 11, RED, Enum.Font.GothamBold)
+    label.Size = UDim2.new(1, -4, 0, 22)
+    return label
 end
 
-local function makeNavButton(name, text, icon, index)
-    local button = Instance.new("TextButton")
-    button.Position = UDim2.new(0, 10, 0, 58 + (index - 1) * 46)
-    button.Size = UDim2.new(1, -20, 0, 38)
-    button.BackgroundColor3 = COLORS.Panel
-    button.BorderSizePixel = 0
-    button.AutoButtonColor = false
-    button.Font = Enum.Font.GothamMedium
-    button.Text = "  " .. icon .. "    " .. text
-    button.TextSize = 12
-    button.TextColor3 = COLORS.Muted
-    button.TextXAlignment = Enum.TextXAlignment.Left
-    button.Parent = nav
-    addCorner(button, 7)
+local function addToggle(parent, labelText, key, description)
+    local row = makeInstance("Frame", {
+        Size = UDim2.new(1, -4, 0, description and 54 or 44),
+        BackgroundColor3 = ROW,
+        BorderSizePixel = 0,
+    }, parent)
+    addCorner(row, 8)
 
-    button.MouseButton1Click:Connect(function()
-        selectPage(name)
+    local label = makeLabel(row, labelText, 13, TEXT, Enum.Font.GothamMedium)
+    label.Position = UDim2.fromOffset(12, description and 7 or 0)
+    label.Size = UDim2.new(1, -76, 0, description and 20 or 44)
+
+    if description then
+        local hint = makeLabel(row, description, 10, MUTED, Enum.Font.Gotham)
+        hint.Position = UDim2.fromOffset(12, 29)
+        hint.Size = UDim2.new(1, -80, 0, 15)
+    end
+
+    local button = makeButton(row, "")
+    button.Size = UDim2.fromOffset(42, 24)
+    button.Position = UDim2.new(1, -54, 0.5, -12)
+
+    local function refresh()
+        local enabled = config[key]
+        button.BackgroundColor3 = enabled and DARK_RED or Color3.fromRGB(43, 44, 50)
+        button.Text = enabled and "ON" or "OFF"
+        button.TextColor3 = enabled and Color3.fromRGB(255, 225, 227) or MUTED
+    end
+
+    configRefreshers[key] = refresh
+    refresh()
+
+    connect(button.Activated, function()
+        config[key] = not config[key]
+        refresh()
     end)
 
-    navButtons[name] = button
+    return row
 end
 
-makeNavButton("Visuals", "Wallhack", "◈", 1)
-makeNavButton("Aim", "Aimbot FOV", "◎", 2)
-makeNavButton("Config", "Config", "⚙", 3)
+local function addSlider(parent, labelText, key, minimum, maximum, step, suffix)
+    local row = makeInstance("Frame", {
+        Size = UDim2.new(1, -4, 0, 62),
+        BackgroundColor3 = ROW,
+        BorderSizePixel = 0,
+    }, parent)
+    addCorner(row, 8)
 
--- Preview fictício, sem leitura de personagens do jogo.
-local preview = Instance.new("Frame")
-preview.Name = "Preview"
-preview.AnchorPoint = Vector2.new(1, 0)
-preview.Position = UDim2.new(1, -12, 0, 10)
-preview.Size = UDim2.new(0, 282, 1, -20)
-preview.BackgroundColor3 = COLORS.Panel
-preview.BorderSizePixel = 0
-preview.Parent = content
-addCorner(preview, 9)
-addStroke(preview, COLORS.Border, 1)
+    local label = makeLabel(row, labelText, 12, TEXT, Enum.Font.GothamMedium)
+    label.Position = UDim2.fromOffset(12, 6)
+    label.Size = UDim2.new(1, -100, 0, 18)
 
-makeLabel(
-    preview,
-    "PREVIEW LOCAL",
-    UDim2.new(1, -28, 0, 24),
-    UDim2.new(0, 14, 0, 12),
-    11,
-    COLORS.Text,
-    Enum.Font.GothamBold
-)
-
-makeLabel(
-    preview,
-    "Elementos de demonstração",
-    UDim2.new(1, -28, 0, 18),
-    UDim2.new(0, 14, 0, 36),
-    10,
-    COLORS.Muted
-)
-
-local previewArea = Instance.new("Frame")
-previewArea.Position = UDim2.new(0, 12, 0, 68)
-previewArea.Size = UDim2.new(1, -24, 1, -82)
-previewArea.BackgroundColor3 = Color3.fromRGB(15, 17, 22)
-previewArea.BorderSizePixel = 0
-previewArea.ClipsDescendants = true
-previewArea.Parent = preview
-addCorner(previewArea, 8)
-
-local backgroundGradient = Instance.new("UIGradient")
-backgroundGradient.Color = ColorSequence.new({
-    ColorSequenceKeypoint.new(0, Color3.fromRGB(20, 25, 32)),
-    ColorSequenceKeypoint.new(1, Color3.fromRGB(13, 15, 20)),
-})
-backgroundGradient.Rotation = 90
-backgroundGradient.Parent = previewArea
-
-local fovCircle = Instance.new("Frame")
-fovCircle.Name = "FovPreview"
-fovCircle.AnchorPoint = Vector2.new(0.5, 0.5)
-fovCircle.Position = UDim2.fromScale(0.5, 0.48)
-fovCircle.Size = UDim2.fromOffset(config.FovRadius * 2, config.FovRadius * 2)
-fovCircle.BackgroundTransparency = 1
-fovCircle.Parent = previewArea
-addCorner(fovCircle, 999)
-local fovStroke = addStroke(fovCircle, config.FovColor, config.FovThickness)
-
-local sampleBox = Instance.new("Frame")
-sampleBox.Name = "SampleBox"
-sampleBox.AnchorPoint = Vector2.new(0.5, 0.5)
-sampleBox.Position = UDim2.fromScale(0.5, 0.48)
-sampleBox.Size = UDim2.fromOffset(74, 138)
-sampleBox.BackgroundTransparency = 1
-sampleBox.Parent = previewArea
-local boxStroke = addStroke(sampleBox, config.EspColor, config.BoxThickness)
-
-local sampleHead = Instance.new("Frame")
-sampleHead.AnchorPoint = Vector2.new(0.5, 0.5)
-sampleHead.Position = UDim2.new(0.5, 0, 0, 19)
-sampleHead.Size = UDim2.fromOffset(24, 24)
-sampleHead.BackgroundColor3 = config.EspColor
-sampleHead.BorderSizePixel = 0
-sampleHead.Parent = sampleBox
-addCorner(sampleHead, 999)
-
-local skeleton = {}
-
-local function addSkeletonLine(name, pointA, pointB)
-    local line = Instance.new("Frame")
-    line.Name = name
-    line.AnchorPoint = Vector2.new(0.5, 0.5)
-    line.BackgroundColor3 = config.EspColor
-    line.BorderSizePixel = 0
-    line.Parent = sampleBox
-
-    table.insert(skeleton, {
-        Object = line,
-        A = pointA,
-        B = pointB,
-    })
-end
-
-addSkeletonLine("Torso", Vector2.new(37, 34), Vector2.new(37, 87))
-addSkeletonLine("LeftArm", Vector2.new(37, 43), Vector2.new(13, 72))
-addSkeletonLine("RightArm", Vector2.new(37, 43), Vector2.new(61, 72))
-addSkeletonLine("LeftLeg", Vector2.new(37, 87), Vector2.new(17, 130))
-addSkeletonLine("RightLeg", Vector2.new(37, 87), Vector2.new(57, 130))
-
-local tracer = Instance.new("Frame")
-tracer.Name = "TracerPreview"
-tracer.AnchorPoint = Vector2.new(0.5, 0.5)
-tracer.BackgroundColor3 = config.EspColor
-tracer.BorderSizePixel = 0
-tracer.Parent = previewArea
-
-local previewCaption = makeLabel(
-    previewArea,
-    "SAMPLE TARGET",
-    UDim2.new(1, -16, 0, 18),
-    UDim2.new(0, 8, 1, -24),
-    9,
-    COLORS.Muted,
-    Enum.Font.GothamBold
-)
-previewCaption.TextXAlignment = Enum.TextXAlignment.Center
-
-local function placeLine(line, pointA, pointB, thickness)
-    local delta = pointB - pointA
-    line.Position = UDim2.fromOffset(
-        (pointA.X + pointB.X) / 2,
-        (pointA.Y + pointB.Y) / 2
-    )
-    line.Size = UDim2.fromOffset(math.max(delta.Magnitude, 1), thickness)
-    line.Rotation = math.deg(math.atan2(delta.Y, delta.X))
-end
-
-local function updatePreview()
-    fovCircle.Visible = config.FovEnabled
-    fovCircle.Size = UDim2.fromOffset(config.FovRadius * 2, config.FovRadius * 2)
-    fovStroke.Color = config.FovColor
-    fovStroke.Thickness = config.FovThickness
-
-    sampleBox.Visible = config.BoxEnabled or config.SkeletonEnabled
-    boxStroke.Enabled = config.BoxEnabled
-    boxStroke.Color = config.EspColor
-    boxStroke.Thickness = config.BoxThickness
-
-    sampleHead.Visible = config.SkeletonEnabled
-    sampleHead.BackgroundColor3 = config.EspColor
-
-    for _, segment in ipairs(skeleton) do
-        segment.Object.Visible = config.SkeletonEnabled
-        segment.Object.BackgroundColor3 = config.EspColor
-        placeLine(segment.Object, segment.A, segment.B, config.SkeletonThickness)
-    end
-
-    tracer.Visible = config.TracerEnabled
-    tracer.BackgroundColor3 = config.EspColor
-
-    local areaSize = previewArea.AbsoluteSize
-    local startPoint = Vector2.new(areaSize.X / 2, areaSize.Y - 34)
-    local endPoint = Vector2.new(areaSize.X / 2, areaSize.Y * 0.48 + 68)
-    placeLine(tracer, startPoint, endPoint, config.TracerThickness)
-end
-
-previewArea:GetPropertyChangedSignal("AbsoluteSize"):Connect(updatePreview)
-
-local function applyChange()
-    updatePreview()
-    publishSettings()
-end
-
--- Cartões e controles
-local function makeSection(parent, text)
-    local item = makeLabel(
-        parent,
-        text,
-        UDim2.new(1, -2, 0, 22),
-        UDim2.new(),
-        10,
-        COLORS.Muted,
-        Enum.Font.GothamBold
-    )
-    item.LayoutOrder = 0
-end
-
-local nextOrder = 0
-
-local function giveOrder(object, page)
-    nextOrder += 1
-    object.LayoutOrder = nextOrder
-    return object
-end
-
-local function makeCard(parent, title, subtitle, height)
-    local card = Instance.new("Frame")
-    card.Size = UDim2.new(1, -2, 0, height or 56)
-    card.BackgroundColor3 = COLORS.Panel
-    card.BorderSizePixel = 0
-    card.Parent = parent
-    addCorner(card, 8)
-    addStroke(card, COLORS.Border, 1)
-
-    makeLabel(
-        card,
-        title,
-        UDim2.new(1, -90, 0, 20),
-        UDim2.new(0, 12, 0, 8),
-        12,
-        COLORS.Text,
-        Enum.Font.GothamBold
-    )
-
-    if subtitle then
-        makeLabel(
-            card,
-            subtitle,
-            UDim2.new(1, -24, 0, 16),
-            UDim2.new(0, 12, 0, 31),
-            10,
-            COLORS.Muted
-        )
-    end
-
-    return card
-end
-
-local function addToggle(parent, id, title, initial, subtitle, callback)
-    local card = giveOrder(makeCard(parent, title, subtitle, subtitle and 62 or 46), parent)
-
-    local switch = Instance.new("TextButton")
-    switch.AnchorPoint = Vector2.new(1, 0)
-    switch.Position = UDim2.new(1, -12, 0, 12)
-    switch.Size = UDim2.fromOffset(38, 20)
-    switch.BackgroundColor3 = initial and COLORS.Accent or COLORS.Off
-    switch.BorderSizePixel = 0
-    switch.Text = ""
-    switch.AutoButtonColor = false
-    switch.Parent = card
-    addCorner(switch, 999)
-
-    local knob = Instance.new("Frame")
-    knob.Size = UDim2.fromOffset(14, 14)
-    knob.BackgroundColor3 = COLORS.Text
-    knob.BorderSizePixel = 0
-    knob.Parent = switch
-    addCorner(knob, 999)
-
-    local value = initial
-
-    local function setValue(newValue, notify)
-        value = newValue
-        switch.BackgroundColor3 = value and COLORS.Accent or COLORS.Off
-        knob.Position = value
-            and UDim2.new(1, -17, 0.5, -7)
-            or UDim2.new(0, 3, 0.5, -7)
-
-        if notify then
-            callback(value)
-        end
-    end
-
-    switch.MouseButton1Click:Connect(function()
-        setValue(not value, true)
-    end)
-
-    setValue(initial, false)
-    controls[id] = function(newValue)
-        setValue(newValue, true)
-    end
-end
-
-local function addSlider(parent, id, title, minimum, maximum, initial, suffix, callback)
-    local card = giveOrder(makeCard(parent, title, nil, 68), parent)
-
-    local valueLabel = makeLabel(
-        card,
-        "",
-        UDim2.new(0, 72, 0, 18),
-        UDim2.new(1, -84, 0, 8),
-        11,
-        COLORS.Accent,
-        Enum.Font.GothamBold
-    )
+    local valueLabel = makeLabel(row, "", 11, RED, Enum.Font.GothamBold)
+    valueLabel.Position = UDim2.new(1, -86, 0, 6)
+    valueLabel.Size = UDim2.fromOffset(72, 18)
     valueLabel.TextXAlignment = Enum.TextXAlignment.Right
 
-    local track = Instance.new("TextButton")
-    track.Position = UDim2.new(0, 12, 0, 40)
-    track.Size = UDim2.new(1, -24, 0, 8)
-    track.BackgroundColor3 = COLORS.Border
-    track.BorderSizePixel = 0
-    track.Text = ""
-    track.AutoButtonColor = false
-    track.Parent = card
-    addCorner(track, 999)
+    local track = makeInstance("TextButton", {
+        AutoButtonColor = false,
+        Text = "",
+        Position = UDim2.fromOffset(12, 38),
+        Size = UDim2.new(1, -24, 0, 8),
+        BackgroundColor3 = Color3.fromRGB(53, 54, 61),
+        BorderSizePixel = 0,
+    }, row)
+    addCorner(track, 5)
 
-    local fill = Instance.new("Frame")
-    fill.Size = UDim2.new(0, 0, 1, 0)
-    fill.BackgroundColor3 = COLORS.Accent
-    fill.BorderSizePixel = 0
-    fill.Parent = track
-    addCorner(fill, 999)
+    local fill = makeInstance("Frame", {
+        Size = UDim2.new(0, 0, 1, 0),
+        BackgroundColor3 = RED,
+        BorderSizePixel = 0,
+    }, track)
+    addCorner(fill, 5)
 
-    local knob = Instance.new("Frame")
-    knob.AnchorPoint = Vector2.new(0.5, 0.5)
-    knob.Size = UDim2.fromOffset(14, 14)
-    knob.BackgroundColor3 = COLORS.Text
-    knob.BorderSizePixel = 0
-    knob.Parent = track
-    addCorner(knob, 999)
-
-    local value = initial
     local dragging = false
 
-    local function setValue(newValue, notify)
-        value = math.clamp(math.floor(newValue + 0.5), minimum, maximum)
-        local alpha = (value - minimum) / (maximum - minimum)
-
-        fill.Size = UDim2.new(alpha, 0, 1, 0)
-        knob.Position = UDim2.new(alpha, 0, 0.5, 0)
-        valueLabel.Text = tostring(value) .. (suffix or "")
-
-        if notify then
-            callback(value)
-        end
-    end
-
-    local function updateFromInput(input)
-        local width = math.max(track.AbsoluteSize.X, 1)
+    local function refresh()
         local alpha = math.clamp(
-            (input.Position.X - track.AbsolutePosition.X) / width,
+            (config[key] - minimum) / (maximum - minimum),
             0,
             1
         )
-        setValue(minimum + alpha * (maximum - minimum), true)
+        fill.Size = UDim2.new(alpha, 0, 1, 0)
+        valueLabel.Text = tostring(config[key]) .. (suffix or "")
     end
 
-    track.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1
-            or input.UserInputType == Enum.UserInputType.Touch then
+    local function setFromX(x)
+        local width = math.max(track.AbsoluteSize.X, 1)
+        local alpha = math.clamp((x - track.AbsolutePosition.X) / width, 0, 1)
+        local raw = minimum + (maximum - minimum) * alpha
+        config[key] = math.clamp(
+            math.floor((raw - minimum) / step + 0.5) * step + minimum,
+            minimum,
+            maximum
+        )
+        refresh()
+    end
+
+    configRefreshers[key] = refresh
+    refresh()
+
+    connect(track.InputBegan, function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
             dragging = true
-            updateFromInput(input)
+            setFromX(input.Position.X)
         end
     end)
 
-    UserInputService.InputChanged:Connect(function(input)
-        if dragging and (
-            input.UserInputType == Enum.UserInputType.MouseMovement
-            or input.UserInputType == Enum.UserInputType.Touch
-        ) then
-            updateFromInput(input)
+    connect(UserInputService.InputChanged, function(input)
+        if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+            setFromX(input.Position.X)
         end
     end)
 
-    UserInputService.InputEnded:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1
-            or input.UserInputType == Enum.UserInputType.Touch then
+    connect(UserInputService.InputEnded, function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
             dragging = false
         end
     end)
 
-    setValue(initial, false)
-    controls[id] = function(newValue)
-        setValue(newValue, true)
-    end
+    return row
 end
 
-local function addColorSliders(parent, prefix, colorKey)
-    local color = config[colorKey]
-    local channels = {
-        R = math.floor(color.R * 255 + 0.5),
-        G = math.floor(color.G * 255 + 0.5),
-        B = math.floor(color.B * 255 + 0.5),
+local function addChoice(parent, labelText, key, choices)
+    local row = makeInstance("Frame", {
+        Size = UDim2.new(1, -4, 0, 44),
+        BackgroundColor3 = ROW,
+        BorderSizePixel = 0,
+    }, parent)
+    addCorner(row, 8)
+
+    local label = makeLabel(row, labelText, 13, TEXT, Enum.Font.GothamMedium)
+    label.Position = UDim2.fromOffset(12, 0)
+    label.Size = UDim2.new(1, -130, 1, 0)
+
+    local button = makeButton(row, "")
+    button.Size = UDim2.fromOffset(112, 28)
+    button.Position = UDim2.new(1, -122, 0.5, -14)
+    button.BackgroundColor3 = Color3.fromRGB(53, 28, 34)
+
+    local function refresh()
+        button.Text = tostring(config[key])
+    end
+
+    configRefreshers[key] = refresh
+    refresh()
+
+    connect(button.Activated, function()
+        local current = table.find(choices, config[key]) or 0
+        config[key] = choices[current % #choices + 1]
+        refresh()
+    end)
+
+    return row
+end
+
+local espPage = makePage("ESP")
+addSection(espPage, "ESP  /  VISUALS")
+addToggle(espPage, "ESP ativado", "EspEnabled")
+addToggle(espPage, "Caixas", "EspBoxes")
+addToggle(espPage, "Esqueleto", "EspSkeleton", "Linhas nos membros e círculo na cabeça.")
+addToggle(espPage, "Nome do jogador", "EspNames")
+addToggle(espPage, "Barra de vida", "EspHealth")
+addToggle(espPage, "Distância", "EspDistance")
+addToggle(espPage, "Linha até jogador", "EspTracers", "Liga sua posição ao alvo.")
+addToggle(espPage, "Ignorar aliados", "EspTeamCheck")
+addSlider(espPage, "Distância máxima", "EspMaxDistance", 100, 3000, 50, " studs")
+addSlider(espPage, "Espessura do esqueleto", "EspSkeletonThickness", 1, 5, 0.5, " px")
+addSlider(espPage, "Espessura da caixa", "EspBoxThickness", 1, 5, 0.5, " px")
+addSlider(espPage, "Espessura da linha até jogador", "EspTracerThickness", 1, 5, 0.5, " px")
+
+addSection(espPage, "COR DO ESP")
+addToggle(espPage, "RGB animado", "EspRainbow", "Aplica um ciclo de cores a todos os elementos do ESP.")
+addSlider(espPage, "Velocidade RGB", "EspRainbowSpeed", 0.1, 2, 0.1, "x")
+addSlider(espPage, "Vermelho", "EspColorR", 0, 255, 1)
+addSlider(espPage, "Verde", "EspColorG", 0, 255, 1)
+addSlider(espPage, "Azul", "EspColorB", 0, 255, 1)
+
+local aimPage = makePage("AIM")
+addSection(aimPage, "AIM  /  CONTROLE")
+addToggle(aimPage, "Aim visível", "AimEnabled", "Segure o botão direito para acompanhar.")
+addToggle(aimPage, "Círculo de FOV", "AimShowFov")
+addToggle(aimPage, "Ignorar aliados", "AimTeamCheck")
+addToggle(aimPage, "Checagem de visibilidade", "AimVisibleCheck")
+addChoice(aimPage, "Parte do alvo", "AimPart", { "Head", "HumanoidRootPart", "UpperTorso" })
+addSlider(aimPage, "FOV", "AimFov", 30, 400, 5, " px")
+addSlider(aimPage, "Suavização (0 = instantânea)", "AimSmooth", 0, 100, 1, "%")
+addSlider(aimPage, "Distância máxima", "AimMaxDistance", 100, 3000, 50, " studs")
+
+addSection(aimPage, "COR E CONTORNO DO FOV")
+addToggle(aimPage, "RGB dinâmico", "AimFovRainbow")
+addSlider(aimPage, "Velocidade RGB", "AimFovRainbowSpeed", 0.1, 2, 0.1, "x")
+addSlider(aimPage, "Espessura do FOV", "AimFovThickness", 1, 5, 0.5, " px")
+addSlider(aimPage, "Vermelho", "AimFovColorR", 0, 255, 1)
+addSlider(aimPage, "Verde", "AimFovColorG", 0, 255, 1)
+addSlider(aimPage, "Azul", "AimFovColorB", 0, 255, 1)
+
+local configPage = makePage("CONFIG")
+addSection(configPage, "CONFIG  /  JSON")
+
+local configNameLabel = makeLabel(configPage, "Nome do arquivo (sem extensão)", 12, TEXT, Enum.Font.GothamMedium)
+configNameLabel.Size = UDim2.new(1, -4, 0, 22)
+
+local configNameBox = makeInstance("TextBox", {
+    ClearTextOnFocus = false,
+    Text = "default",
+    PlaceholderText = "ex.: minha_config",
+    PlaceholderColor3 = MUTED,
+    TextColor3 = TEXT,
+    TextSize = 13,
+    Font = Enum.Font.Gotham,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    BackgroundColor3 = ROW,
+    BorderSizePixel = 0,
+    Size = UDim2.new(1, -4, 0, 38),
+}, configPage)
+addCorner(configNameBox, 8)
+
+makeInstance("UIPadding", {
+    PaddingLeft = UDim.new(0, 12),
+    PaddingRight = UDim.new(0, 12),
+}, configNameBox)
+
+local configActions = makeInstance("Frame", {
+    Size = UDim2.new(1, -4, 0, 38),
+    BackgroundTransparency = 1,
+}, configPage)
+
+makeInstance("UIListLayout", {
+    FillDirection = Enum.FillDirection.Horizontal,
+    Padding = UDim.new(0, 8),
+    SortOrder = Enum.SortOrder.LayoutOrder,
+}, configActions)
+
+local saveButton = makeButton(configActions, "Salvar")
+saveButton.LayoutOrder = 1
+saveButton.Size = UDim2.new(1 / 3, -6, 1, 0)
+saveButton.BackgroundColor3 = DARK_RED
+
+local exportButton = makeButton(configActions, "Exportar")
+exportButton.LayoutOrder = 2
+exportButton.Size = UDim2.new(1 / 3, -6, 1, 0)
+
+local importButton = makeButton(configActions, "Importar")
+importButton.LayoutOrder = 3
+importButton.Size = UDim2.new(1 / 3, -6, 1, 0)
+
+local configStatus = makeLabel(configPage, "Arquivos: RedlineConfigs/", 11, MUTED, Enum.Font.Gotham)
+configStatus.Size = UDim2.new(1, -4, 0, 36)
+configStatus.TextWrapped = true
+
+local CONFIG_FOLDER = "RedlineConfigs"
+local EXPORT_FOLDER = "RedlineConfigs/exports"
+
+local numericRanges = {
+    EspMaxDistance = { 100, 3000 },
+    EspRainbowSpeed = { 0.1, 2 },
+    EspColorR = { 0, 255 },
+    EspColorG = { 0, 255 },
+    EspColorB = { 0, 255 },
+
+    AimFov = { 30, 400 },
+    AimSmooth = { 0, 100 },
+    AimMaxDistance = { 100, 3000 },
+    AimFovColorR = { 0, 255 },
+    AimFovColorG = { 0, 255 },
+    AimFovColorB = { 0, 255 },
+    AimFovRainbowSpeed = { 0.1, 2 },
+    AimFovThickness = { 1, 5 },
+    EspSkeletonThickness = { 1, 5 },
+    EspBoxThickness = { 1, 5 },
+    EspTracerThickness = { 1, 5 },
+}
+
+local validPartNames = {
+    Head = true,
+    HumanoidRootPart = true,
+    UpperTorso = true,
+}
+
+local function ensureFolder(path)
+    if type(isfolder) ~= "function" or type(makefolder) ~= "function" then
+        return false, "API de pastas indisponível."
+    end
+
+    local ok, exists = pcall(isfolder, path)
+    if ok and exists then
+        return true
+    end
+
+    local created, err = pcall(makefolder, path)
+    if not created then
+        return false, tostring(err)
+    end
+
+    return true
+end
+
+local function normalizeConfigName()
+    local name = configNameBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+    name = name:gsub("%.json$", "")
+
+    if name == "" then
+        return nil, "Digite um nome de arquivo."
+    end
+
+    if #name > 40 or not name:match("^[%w_-]+$") then
+        return nil, "Use letras, números, _ ou - no nome."
+    end
+
+    return name
+end
+
+local function configPayload()
+    return {
+        version = 1,
+        settings = table.clone(config),
     }
+end
 
-    local function updateColor()
-        config[colorKey] = Color3.fromRGB(channels.R, channels.G, channels.B)
-        applyChange()
+local function writeConfig(path)
+    if type(writefile) ~= "function" then
+        return false, "API writefile indisponível."
     end
 
-    for _, channel in ipairs({"R", "G", "B"}) do
-        local currentChannel = channel
-        addSlider(
-            parent,
-            prefix .. currentChannel,
-            prefix .. " " .. currentChannel,
-            0,
-            255,
-            channels[currentChannel],
-            "",
-            function(value)
-                channels[currentChannel] = value
-                updateColor()
+    local encoded, json = pcall(function()
+        return HttpService:JSONEncode(configPayload())
+    end)
+    if not encoded then
+        return false, "Falha ao gerar JSON: " .. tostring(json)
+    end
+
+    local wrote, err = pcall(writefile, path, json)
+    if not wrote then
+        return false, "Falha ao gravar arquivo: " .. tostring(err)
+    end
+
+    return true
+end
+
+local function validateConfig(decoded)
+    if type(decoded) ~= "table" then
+        return nil, "O JSON não contém uma tabela."
+    end
+
+    local source = type(decoded.settings) == "table" and decoded.settings or decoded
+    local validated = {}
+
+    for key, defaultValue in pairs(defaultConfig) do
+        local value = source[key]
+
+        if value == nil then
+            validated[key] = config[key]
+        elseif type(value) ~= type(defaultValue) then
+            return nil, "Tipo inválido no campo " .. key .. "."
+        elseif type(value) == "number" then
+            local range = numericRanges[key]
+
+            if value ~= value or value == math.huge or value == -math.huge then
+                return nil, "Número inválido no campo " .. key .. "."
             end
-        )
+
+            if range and (value < range[1] or value > range[2]) then
+                return nil, "Valor fora do limite no campo " .. key .. "."
+            end
+
+            validated[key] = value
+        elseif key == "AimPart" then
+            if not validPartNames[value] then
+                return nil, "Parte inválida no campo " .. key .. "."
+            end
+            validated[key] = value
+        else
+            validated[key] = value
+        end
+    end
+
+    return validated
+end
+
+local function refreshConfigUI()
+    for _, refresh in pairs(configRefreshers) do
+        pcall(refresh)
     end
 end
 
--- Página Visuals
-makeSection(visualsPage, "PLAYER VISUALS")
-
-addToggle(visualsPage, "BoxEnabled", "Caixa de demonstração", config.BoxEnabled,
-    "Exibida somente no preview local.", function(value)
-        config.BoxEnabled = value
-        applyChange()
-    end)
-
-addToggle(visualsPage, "SkeletonEnabled", "Esqueleto de demonstração", config.SkeletonEnabled,
-    "Segmentos ilustrativos no preview.", function(value)
-        config.SkeletonEnabled = value
-        applyChange()
-    end)
-
-addToggle(visualsPage, "TracerEnabled", "Linha até o alvo de exemplo", config.TracerEnabled,
-    "Linha desenhada dentro do preview.", function(value)
-        config.TracerEnabled = value
-        applyChange()
-    end)
-
-addSlider(visualsPage, "BoxThickness", "Espessura da caixa", 1, 8, config.BoxThickness, " px",
-    function(value)
-        config.BoxThickness = value
-        applyChange()
-    end)
-
-addSlider(visualsPage, "SkeletonThickness", "Espessura do esqueleto", 1, 8, config.SkeletonThickness, " px",
-    function(value)
-        config.SkeletonThickness = value
-        applyChange()
-    end)
-
-addSlider(visualsPage, "TracerThickness", "Espessura da linha", 1, 8, config.TracerThickness, " px",
-    function(value)
-        config.TracerThickness = value
-        applyChange()
-    end)
-
-makeSection(visualsPage, "COR DO ESP")
-addColorSliders(visualsPage, "Esp", "EspColor")
-
-addToggle(visualsPage, "EspRainbow", "RGB contínuo do ESP", config.EspRainbow,
-    "Ciclo de cores aplicado ao preview.", function(value)
-        config.EspRainbow = value
-        applyChange()
-    end)
-
--- Página Aim: controles do círculo de referência, sem lógica de mira.
-makeSection(aimPage, "MARCADOR DE FOV")
-
-addToggle(aimPage, "FovEnabled", "Exibir círculo de FOV", config.FovEnabled,
-    "Círculo de referência no preview local.", function(value)
-        config.FovEnabled = value
-        applyChange()
-    end)
-
-addSlider(aimPage, "FovRadius", "Raio do círculo", 25, 180, config.FovRadius, " px",
-    function(value)
-        config.FovRadius = value
-        applyChange()
-    end)
-
-addSlider(aimPage, "FovThickness", "Espessura do círculo", 1, 8, config.FovThickness, " px",
-    function(value)
-        config.FovThickness = value
-        applyChange()
-    end)
-
-makeSection(aimPage, "COR DO FOV")
-addColorSliders(aimPage, "Fov", "FovColor")
-
-addToggle(aimPage, "FovRainbow", "RGB contínuo do FOV", config.FovRainbow,
-    "Ciclo de cores aplicado ao círculo do preview.", function(value)
-        config.FovRainbow = value
-        applyChange()
-    end)
-
--- Página Config
-makeSection(configPage, "ESTADO DA CONFIGURAÇÃO")
-
-local destinationCard = giveOrder(makeCard(configPage, "Destino das configurações", nil, 64), configPage)
-makeLabel(
-    destinationCard,
-    "PlayerGui.PIRUKISXDebugSettings — atributos e evento local SettingsChanged.",
-    UDim2.new(1, -24, 0, 28),
-    UDim2.new(0, 12, 0, 30),
-    10,
-    COLORS.Muted
-)
-
-local resetButton = Instance.new("TextButton")
-resetButton.Size = UDim2.new(1, -2, 0, 40)
-resetButton.BackgroundColor3 = COLORS.Card
-resetButton.BorderSizePixel = 0
-resetButton.Font = Enum.Font.GothamBold
-resetButton.Text = "RESTAURAR PADRÕES"
-resetButton.TextSize = 11
-resetButton.TextColor3 = COLORS.Text
-resetButton.Parent = configPage
-addCorner(resetButton, 8)
-addStroke(resetButton, COLORS.Border, 1)
-giveOrder(resetButton, configPage)
-
-resetButton.MouseButton1Click:Connect(function()
-    for key, value in pairs(defaults) do
-        config[key] = value
-    end
-
-    for _, id in ipairs({
-        "BoxEnabled",
-        "SkeletonEnabled",
-        "TracerEnabled",
-        "FovEnabled",
-        "EspRainbow",
-        "FovRainbow",
-        "BoxThickness",
-        "SkeletonThickness",
-        "TracerThickness",
-        "FovThickness",
-        "FovRadius",
-    }) do
-        if controls[id] then
-            controls[id](defaults[id])
-        end
-    end
-
-    local function resetColorSliders(prefix, color)
-        local channels = {
-            R = math.floor(color.R * 255 + 0.5),
-            G = math.floor(color.G * 255 + 0.5),
-            B = math.floor(color.B * 255 + 0.5),
-        }
-
-        for channel, value in pairs(channels) do
-            local id = prefix .. channel
-            if controls[id] then
-                controls[id](value)
-            end
-        end
-    end
-
-    resetColorSliders("Esp", defaults.EspColor)
-    resetColorSliders("Fov", defaults.FovColor)
-    applyChange()
-end)
-
--- RGB contínuo para o preview; publica as cores a cada 0,1 segundo.
-local rainbowTime = 0
-local publishTime = 0
-
-RunService.RenderStepped:Connect(function(deltaTime)
-    if not config.EspRainbow and not config.FovRainbow then
+local function saveConfig()
+    local name, nameError = normalizeConfigName()
+    if not name then
+        configStatus.Text = nameError
+        configStatus.TextColor3 = RED
         return
     end
 
-    rainbowTime += deltaTime
-    publishTime += deltaTime
-
-    local color = Color3.fromHSV((rainbowTime * 0.18) % 1, 0.9, 1)
-
-    if config.EspRainbow then
-        config.EspColor = color
+    local folderOk, folderError = ensureFolder(CONFIG_FOLDER)
+    if not folderOk then
+        configStatus.Text = folderError
+        configStatus.TextColor3 = RED
+        return
     end
 
-    if config.FovRainbow then
-        config.FovColor = color
+    local path = CONFIG_FOLDER .. "/" .. name .. ".json"
+    local ok, err = writeConfig(path)
+    configStatus.Text = ok and ("Salvo: " .. path) or err
+    configStatus.TextColor3 = ok and GREEN or RED
+end
+
+local function exportConfig()
+    local name, nameError = normalizeConfigName()
+    if not name then
+        configStatus.Text = nameError
+        configStatus.TextColor3 = RED
+        return
     end
 
-    updatePreview()
+    local baseOk, baseError = ensureFolder(CONFIG_FOLDER)
+    if not baseOk then
+        configStatus.Text = baseError
+        configStatus.TextColor3 = RED
+        return
+    end
 
-    if publishTime >= 0.1 then
-        publishTime = 0
-        publishSettings()
+    local exportOk, exportError = ensureFolder(EXPORT_FOLDER)
+    if not exportOk then
+        configStatus.Text = exportError
+        configStatus.TextColor3 = RED
+        return
+    end
+
+    local path = EXPORT_FOLDER .. "/" .. name .. "-export.json"
+    local ok, err = writeConfig(path)
+    configStatus.Text = ok and ("Exportado: " .. path) or err
+    configStatus.TextColor3 = ok and GREEN or RED
+end
+
+local function importConfig()
+    local name, nameError = normalizeConfigName()
+    if not name then
+        configStatus.Text = nameError
+        configStatus.TextColor3 = RED
+        return
+    end
+
+    if type(isfile) ~= "function" or type(readfile) ~= "function" then
+        configStatus.Text = "API de leitura indisponível."
+        configStatus.TextColor3 = RED
+        return
+    end
+
+    local paths = {
+        CONFIG_FOLDER .. "/" .. name .. ".json",
+        EXPORT_FOLDER .. "/" .. name .. "-export.json",
+    }
+
+    local path
+    for _, candidate in ipairs(paths) do
+        local ok, exists = pcall(isfile, candidate)
+        if ok and exists then
+            path = candidate
+            break
+        end
+    end
+
+    if not path then
+        configStatus.Text = "Config não encontrada."
+        configStatus.TextColor3 = RED
+        return
+    end
+
+    local readOk, raw = pcall(readfile, path)
+    if not readOk or type(raw) ~= "string" then
+        configStatus.Text = "Falha ao ler: " .. path
+        configStatus.TextColor3 = RED
+        return
+    end
+
+    local decodeOk, decoded = pcall(function()
+        return HttpService:JSONDecode(raw)
+    end)
+    if not decodeOk then
+        configStatus.Text = "JSON inválido: " .. tostring(decoded)
+        configStatus.TextColor3 = RED
+        return
+    end
+
+    local validated, validationError = validateConfig(decoded)
+    if not validated then
+        configStatus.Text = validationError
+        configStatus.TextColor3 = RED
+        return
+    end
+
+    for key, value in pairs(validated) do
+        config[key] = value
+    end
+
+    refreshConfigUI()
+
+    configStatus.Text = "Importado: " .. path
+    configStatus.TextColor3 = GREEN
+end
+
+connect(saveButton.Activated, saveConfig)
+connect(exportButton.Activated, exportConfig)
+connect(importButton.Activated, importConfig)
+
+local function selectTab(name)
+    activeTab = name
+
+    for pageName, page in pairs(pages) do
+        page.Visible = pageName == name
+    end
+
+    for tabName, button in pairs(tabs) do
+        local selected = tabName == name
+        button.BackgroundColor3 = selected and Color3.fromRGB(27, 74, 94) or Color3.fromRGB(18, 19, 24)
+        button.TextColor3 = selected and TEXT or MUTED
+    end
+
+    local labels = {
+        ESP = "◉   Wallhack  /  Players",
+        AIM = "◈   Aim Assistance  /  Aimbot",
+        CONFIG = "⚙   Settings  /  Configs",
+    }
+    breadcrumb.Text = labels[name] or name
+    previewTitle.Text = name == "CONFIG" and "CONFIGURATION" or "PLAYER PREVIEW"
+end
+
+for index, name in ipairs({ "ESP", "AIM", "CONFIG" }) do
+    local labels = {
+        ESP = "◉   Players",
+        AIM = "◈   Aimbot",
+        CONFIG = "⚙   Configs",
+    }
+    local button = makeButton(tabList, labels[name])
+    button.LayoutOrder = index
+    button.Size = UDim2.new(1, 0, 0, 36)
+    button.TextSize = 11
+    button.Font = Enum.Font.GothamBold
+    button.TextXAlignment = Enum.TextXAlignment.Left
+    makeInstance("UIPadding", { PaddingLeft = UDim.new(0, 10) }, button)
+    tabs[name] = button
+
+    connect(button.Activated, function()
+        selectTab(name)
+    end)
+end
+
+connect(searchBox:GetPropertyChangedSignal("Text"), function()
+    local query = string.lower(searchBox.Text)
+    for name, button in pairs(tabs) do
+        local text = string.lower(button.Text)
+        button.Visible = query == "" or string.find(text, query, 1, true) ~= nil
     end
 end)
 
-UserInputService.InputBegan:Connect(function(input, processed)
-    if not processed and input.KeyCode == Enum.KeyCode.F4 then
-        main.Visible = not main.Visible
-        restoreButton.Visible = not main.Visible
+selectTab(activeTab)
+
+local dragState
+connect(topbar.InputBegan, function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragState = {
+            pointer = input.Position,
+            panel = panel.Position,
+        }
     end
 end)
 
-selectPage("Visuals")
-updatePreview()
-publishSettings()
+connect(UserInputService.InputChanged, function(input)
+    if dragState and input.UserInputType == Enum.UserInputType.MouseMovement then
+        local delta = input.Position - dragState.pointer
+        local start = dragState.panel
+
+        panel.Position = UDim2.new(
+            start.X.Scale,
+            start.X.Offset + delta.X,
+            start.Y.Scale,
+            start.Y.Offset + delta.Y
+        )
+    end
+end)
+
+connect(UserInputService.InputEnded, function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragState = nil
+    end
+end)
+
+connect(UserInputService.InputBegan, function(input, processed)
+    if input.UserInputType == Enum.UserInputType.MouseButton2 then
+        aimHeld = true
+        return
+    end
+
+    if processed then
+        return
+    end
+
+    if input.KeyCode == Enum.KeyCode.F4 then
+        setMinimized(uiVisible)
+    elseif input.KeyCode == Enum.KeyCode.F5 then
+        config.EspEnabled = not config.EspEnabled
+        if configRefreshers.EspEnabled then
+            configRefreshers.EspEnabled()
+        end
+    elseif input.KeyCode == Enum.KeyCode.F6 then
+        config.AimEnabled = not config.AimEnabled
+        if configRefreshers.AimEnabled then
+            configRefreshers.AimEnabled()
+        end
+    end
+end)
+
+connect(UserInputService.InputEnded, function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton2 then
+        aimHeld = false
+    end
+end)
+
+gui.Enabled = true
