@@ -6,9 +6,11 @@
 -- F6: alternar aim visível
 -- Aim visível: segure botão direito
 --
--- Silent aim: hook de Camera:ViewportPointToRay / ScreenPointToRay.
--- Configurações: aba CONFIG, arquivos em RedlineConfigs/ no workspace do Solara.
--- Ícone: tente colocar pitoco.png no workspace do Solara se o caminho OneDrive falhar.
+-- Silent aim depende de o jogo usar Camera:ViewportPointToRay
+-- ou Camera:ScreenPointToRay para construir o tiro.
+-- Configurações JSON: workspace/RedlineConfigs no Solara.
+-- Ícone: pitoco.png; se o caminho OneDrive falhar, coloque o arquivo
+-- na pasta workspace do Solara.
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -16,8 +18,8 @@ local UserInputService = game:GetService("UserInputService")
 local HttpService = game:GetService("HttpService")
 
 local LocalPlayer = Players.LocalPlayer
-
 local env = (type(getgenv) == "function" and getgenv()) or _G
+
 if type(env.__PIRUKISX_CLEANUP) == "function" then
     pcall(env.__PIRUKISX_CLEANUP)
 end
@@ -29,8 +31,15 @@ local defaultConfig = {
     EspNames = true,
     EspHealth = true,
     EspDistance = true,
+    EspTracers = false,
     EspTeamCheck = true,
     EspMaxDistance = 1500,
+
+    EspRainbow = false,
+    EspRainbowSpeed = 0.5,
+    EspColorR = 235,
+    EspColorG = 42,
+    EspColorB = 55,
 
     AimEnabled = true,
     AimShowFov = true,
@@ -40,6 +49,9 @@ local defaultConfig = {
     AimFov = 140,
     AimSmooth = 0,
     AimMaxDistance = 1500,
+    AimFovColorR = 235,
+    AimFovColorG = 42,
+    AimFovColorB = 55,
 
     SilentEnabled = false,
     SilentUseFOV = true,
@@ -50,6 +62,9 @@ local defaultConfig = {
     SilentHitChance = 100,
     SilentFOV = 130,
     SilentPrediction = 0,
+    SilentFovColorR = 235,
+    SilentFovColorG = 42,
+    SilentFovColorB = 55,
 }
 
 local config = table.clone(defaultConfig)
@@ -63,7 +78,10 @@ local espObjects = {}
 local espErrors = {}
 local frameErrorReported = false
 local configRefreshers = {}
+local tabs = {}
+local pages = {}
 local activeTab = "ESP"
+local silentStatus
 
 local RED = Color3.fromRGB(235, 42, 55)
 local DARK_RED = Color3.fromRGB(105, 18, 27)
@@ -211,6 +229,29 @@ fovCircle.Thickness = 1.5
 fovCircle.Filled = false
 fovCircle.Transparency = 0.9
 
+local silentFovCircle = makeDrawing("Circle")
+silentFovCircle.Color = RED
+silentFovCircle.Thickness = 1.5
+silentFovCircle.Filled = false
+silentFovCircle.Transparency = 0.9
+
+local function rgbColor(r, g, b)
+    return Color3.fromRGB(
+        math.clamp(math.floor(r + 0.5), 0, 255),
+        math.clamp(math.floor(g + 0.5), 0, 255),
+        math.clamp(math.floor(b + 0.5), 0, 255)
+    )
+end
+
+local function getEspColor()
+    if config.EspRainbow then
+        local speed = math.clamp(config.EspRainbowSpeed, 0.1, 2)
+        return Color3.fromHSV((time() * speed) % 1, 1, 1)
+    end
+
+    return rgbColor(config.EspColorR, config.EspColorG, config.EspColorB)
+end
+
 local function getRoot(character)
     if not character then
         return nil
@@ -254,6 +295,7 @@ local function ensureEspObjects(player)
         healthBack = makeDrawing("Square"),
         healthFill = makeDrawing("Square"),
         headCircle = makeDrawing("Circle"),
+        tracer = makeDrawing("Line"),
         skeletonLines = {},
     }
 
@@ -284,6 +326,9 @@ local function ensureEspObjects(player)
     objects.headCircle.Color = RED
     objects.headCircle.Thickness = 1.5
     objects.headCircle.Filled = false
+
+    objects.tracer.Color = RED
+    objects.tracer.Thickness = 1.5
 
     for index = 1, #R15_BONES do
         local line = makeDrawing("Line")
@@ -337,6 +382,7 @@ local function projectCharacterBounds(camera, character)
 
     local width = maxX - minX
     local height = maxY - minY
+
     if width < 2 or height < 4 or width > 3000 or height > 3000 then
         return nil
     end
@@ -432,6 +478,18 @@ local function updateEsp(player, camera, localRoot)
         return
     end
 
+    local espColor = getEspColor()
+    objects.box.Color = espColor
+    objects.name.Color = espColor
+    objects.distance.Color = espColor
+    objects.healthFill.Color = espColor
+    objects.headCircle.Color = espColor
+    objects.tracer.Color = espColor
+
+    for _, line in ipairs(objects.skeletonLines) do
+        line.Color = espColor
+    end
+
     if config.EspSkeleton then
         updateSkeleton(objects, camera, character, humanoid)
     else
@@ -445,6 +503,18 @@ local function updateEsp(player, camera, localRoot)
     if not minX then
         hideObjects(objects)
         return
+    end
+
+    local localScreen = camera:WorldToViewportPoint(localRoot.Position)
+    local targetScreen = camera:WorldToViewportPoint(root.Position)
+
+    objects.tracer.Visible = config.EspTracers
+        and localScreen.Z > 0
+        and targetScreen.Z > 0
+
+    if objects.tracer.Visible then
+        objects.tracer.From = Vector2.new(localScreen.X, localScreen.Y)
+        objects.tracer.To = Vector2.new(targetScreen.X, targetScreen.Y)
     end
 
     local width = maxX - minX
@@ -480,11 +550,6 @@ local function updateEsp(player, camera, localRoot)
         local fillHeight = height * healthRatio
         objects.healthFill.Position = Vector2.new(minX - 6, maxY - fillHeight)
         objects.healthFill.Size = Vector2.new(2, fillHeight)
-        objects.healthFill.Color = Color3.fromRGB(
-            math.floor(255 * (1 - healthRatio)),
-            math.floor(220 * healthRatio),
-            45
-        )
     end
 end
 
@@ -505,12 +570,17 @@ end
 
 local function isVisible(targetPart, targetCharacter)
     local localCharacter = LocalPlayer.Character
+    local camera = workspace.CurrentCamera
+    if not camera then
+        return false
+    end
+
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
     params.FilterDescendantsInstances = localCharacter and { localCharacter } or {}
     params.IgnoreWater = true
 
-    local origin = workspace.CurrentCamera.CFrame.Position
+    local origin = camera.CFrame.Position
     local direction = targetPart.Position - origin
     local result = workspace:Raycast(origin, direction, params)
 
@@ -603,7 +673,7 @@ local function installSilentHook()
         or type(getnamecallmethod) ~= "function"
         or type(setreadonly) ~= "function"
     then
-        return false, "Solara não expôs getrawmetatable/getnamecallmethod/setreadonly."
+        return false, "API de metatable necessária não está disponível."
     end
 
     local okMeta, metatable = pcall(getrawmetatable, game)
@@ -613,7 +683,7 @@ local function installSilentHook()
 
     local originalNamecall = rawget(metatable, "__namecall")
     if type(originalNamecall) ~= "function" then
-        return false, "A metatable não tem __namecall válido."
+        return false, "__namecall original inválido."
     end
 
     local state = {
@@ -675,8 +745,6 @@ local function installSilentHook()
                 return originalRay
             end
 
-            -- Mantém o comprimento do Ray original; o jogo continua aplicando
-            -- o alcance da arma no ponto em que consome esse Ray.
             return Ray.new(
                 origin,
                 direction.Unit * originalRay.Direction.Magnitude
@@ -702,6 +770,13 @@ local function isFocused()
 
     local ok, active = pcall(isrbxactive)
     return ok and active == true
+end
+
+local function roundPixel(value)
+    if value >= 0 then
+        return math.floor(value + 0.5)
+    end
+    return math.ceil(value - 0.5)
 end
 
 local function updateAim(camera)
@@ -731,8 +806,9 @@ local function updateAim(camera)
     local delta = Vector2.new(projected.X, projected.Y) - center
     local smooth = math.clamp(config.AimSmooth, 0, 100) / 100
     local amount = 0.005 + ((1 - smooth) ^ 2) * 0.995
-    local moveX = math.floor(delta.X * amount + (delta.X >= 0 and 0.5 or -0.5))
-    local moveY = math.floor(delta.Y * amount + (delta.Y >= 0 and 0.5 or -0.5))
+
+    local moveX = roundPixel(delta.X * amount)
+    local moveY = roundPixel(delta.Y * amount)
 
     if moveX ~= 0 or moveY ~= 0 then
         pcall(function()
@@ -745,16 +821,34 @@ local function updateFrame()
     local camera = workspace.CurrentCamera
     if not camera then
         fovCircle.Visible = false
+        silentFovCircle.Visible = false
+
         for _, objects in pairs(espObjects) do
             hideObjects(objects)
         end
+
         return
     end
 
     local center = camera.ViewportSize * 0.5
+
     fovCircle.Position = center
     fovCircle.Radius = config.AimFov
+    fovCircle.Color = rgbColor(
+        config.AimFovColorR,
+        config.AimFovColorG,
+        config.AimFovColorB
+    )
     fovCircle.Visible = config.AimEnabled and config.AimShowFov
+
+    silentFovCircle.Position = center
+    silentFovCircle.Radius = config.SilentFOV
+    silentFovCircle.Color = rgbColor(
+        config.SilentFovColorR,
+        config.SilentFovColorG,
+        config.SilentFovColorB
+    )
+    silentFovCircle.Visible = config.SilentEnabled and config.SilentUseFOV
 
     local localCharacter = LocalPlayer.Character
     local localHumanoid = getAliveHumanoid(localCharacter)
@@ -797,6 +891,7 @@ local function safeUpdateFrame()
 
     if not ok then
         fovCircle.Visible = false
+        silentFovCircle.Visible = false
 
         for _, objects in pairs(espObjects) do
             hideObjects(objects)
@@ -889,7 +984,7 @@ local panel = makeInstance("Frame", {
     Name = "MainPanel",
     AnchorPoint = Vector2.new(0.5, 0.5),
     Position = UDim2.new(0.5, 0, 0.5, 0),
-    Size = UDim2.fromOffset(460, 520),
+    Size = UDim2.fromOffset(460, 540),
     BackgroundColor3 = PANEL,
     BorderSizePixel = 0,
 }, gui)
@@ -1010,10 +1105,6 @@ local pageHolder = makeInstance("Frame", {
     ClipsDescendants = true,
 }, panel)
 
-local pages = {}
-local tabs = {}
-local activeTabButtons = {}
-
 local function makePage(name)
     local page = makeInstance("ScrollingFrame", {
         Name = name,
@@ -1082,8 +1173,7 @@ local function addToggle(parent, labelText, key, description)
     refresh()
 
     connect(button.Activated, function()
-        local oldValue = config[key]
-        config[key] = not oldValue
+        config[key] = not config[key]
 
         if key == "SilentEnabled" and config[key] then
             local ok, message = installSilentHook()
@@ -1140,7 +1230,11 @@ local function addSlider(parent, labelText, key, minimum, maximum, step, suffix)
     local dragging = false
 
     local function refresh()
-        local alpha = math.clamp((config[key] - minimum) / (maximum - minimum), 0, 1)
+        local alpha = math.clamp(
+            (config[key] - minimum) / (maximum - minimum),
+            0,
+            1
+        )
         fill.Size = UDim2.new(alpha, 0, 1, 0)
         valueLabel.Text = tostring(config[key]) .. (suffix or "")
     end
@@ -1223,8 +1317,16 @@ addToggle(espPage, "Esqueleto", "EspSkeleton", "Linhas nos membros e círculo na
 addToggle(espPage, "Nome do jogador", "EspNames")
 addToggle(espPage, "Barra de vida", "EspHealth")
 addToggle(espPage, "Distância", "EspDistance")
+addToggle(espPage, "Linha até jogador", "EspTracers", "Liga sua posição ao alvo.")
 addToggle(espPage, "Ignorar aliados", "EspTeamCheck")
 addSlider(espPage, "Distância máxima", "EspMaxDistance", 100, 3000, 50, " studs")
+
+addSection(espPage, "COR DO ESP")
+addToggle(espPage, "RGB animado", "EspRainbow", "Aplica um ciclo de cores a todos os elementos do ESP.")
+addSlider(espPage, "Velocidade RGB", "EspRainbowSpeed", 0.1, 2, 0.1, "x")
+addSlider(espPage, "Vermelho", "EspColorR", 0, 255, 1)
+addSlider(espPage, "Verde", "EspColorG", 0, 255, 1)
+addSlider(espPage, "Azul", "EspColorB", 0, 255, 1)
 
 local aimPage = makePage("AIM")
 addSection(aimPage, "AIM  /  CONTROLE")
@@ -1237,9 +1339,14 @@ addSlider(aimPage, "FOV", "AimFov", 30, 400, 5, " px")
 addSlider(aimPage, "Suavização (0 = instantânea)", "AimSmooth", 0, 100, 1, "%")
 addSlider(aimPage, "Distância máxima", "AimMaxDistance", 100, 3000, 50, " studs")
 
+addSection(aimPage, "COR DO FOV")
+addSlider(aimPage, "Vermelho", "AimFovColorR", 0, 255, 1)
+addSlider(aimPage, "Verde", "AimFovColorG", 0, 255, 1)
+addSlider(aimPage, "Azul", "AimFovColorB", 0, 255, 1)
+
 local silentPage = makePage("SILENT")
 addSection(silentPage, "SILENT AIM  /  CONFIGURAÇÕES")
-addToggle(silentPage, "Silent aim ativado", "SilentEnabled", "Redireciona os Camera Rays interceptados.")
+addToggle(silentPage, "Silent aim ativado", "SilentEnabled", "Interpreta Camera Rays para selecionar alvo.")
 addToggle(silentPage, "Usar FOV", "SilentUseFOV")
 addToggle(silentPage, "Ignorar aliados", "SilentTeamCheck")
 addToggle(silentPage, "Checagem de parede", "SilentWallCheck")
@@ -1249,7 +1356,12 @@ addSlider(silentPage, "Chance de acerto", "SilentHitChance", 1, 100, 1, "%")
 addSlider(silentPage, "Distância máxima", "SilentMaxDistance", 50, 1500, 25, " studs")
 addSlider(silentPage, "Predição", "SilentPrediction", 0, 1, 0.01, " s")
 
-local silentStatus = makeLabel(silentPage, "Hook: ainda não instalado", 11, MUTED, Enum.Font.Gotham)
+addSection(silentPage, "COR DO FOV")
+addSlider(silentPage, "Vermelho", "SilentFovColorR", 0, 255, 1)
+addSlider(silentPage, "Verde", "SilentFovColorG", 0, 255, 1)
+addSlider(silentPage, "Azul", "SilentFovColorB", 0, 255, 1)
+
+silentStatus = makeLabel(silentPage, "Hook: ainda não instalado", 11, MUTED, Enum.Font.Gotham)
 silentStatus.Size = UDim2.new(1, -4, 0, 32)
 silentStatus.TextWrapped = true
 
@@ -1312,13 +1424,25 @@ local EXPORT_FOLDER = "RedlineConfigs/exports"
 
 local numericRanges = {
     EspMaxDistance = { 100, 3000 },
+    EspRainbowSpeed = { 0.1, 2 },
+    EspColorR = { 0, 255 },
+    EspColorG = { 0, 255 },
+    EspColorB = { 0, 255 },
+
     AimFov = { 30, 400 },
     AimSmooth = { 0, 100 },
     AimMaxDistance = { 100, 3000 },
+    AimFovColorR = { 0, 255 },
+    AimFovColorG = { 0, 255 },
+    AimFovColorB = { 0, 255 },
+
     SilentMaxDistance = { 50, 1500 },
     SilentHitChance = { 1, 100 },
     SilentFOV = { 10, 500 },
     SilentPrediction = { 0, 1 },
+    SilentFovColorR = { 0, 255 },
+    SilentFovColorG = { 0, 255 },
+    SilentFovColorB = { 0, 255 },
 }
 
 local validPartNames = {
@@ -1360,7 +1484,7 @@ local function normalizeConfigName()
     return name
 end
 
-local function payload()
+local function configPayload()
     return {
         version = 1,
         settings = table.clone(config),
@@ -1373,7 +1497,7 @@ local function writeConfig(path)
     end
 
     local encoded, json = pcall(function()
-        return HttpService:JSONEncode(payload())
+        return HttpService:JSONEncode(configPayload())
     end)
     if not encoded then
         return false, "Falha ao gerar JSON: " .. tostring(json)
@@ -1404,12 +1528,15 @@ local function validateConfig(decoded)
             return nil, "Tipo inválido no campo " .. key .. "."
         elseif type(value) == "number" then
             local range = numericRanges[key]
+
             if value ~= value or value == math.huge or value == -math.huge then
                 return nil, "Número inválido no campo " .. key .. "."
             end
+
             if range and (value < range[1] or value > range[2]) then
                 return nil, "Valor fora do limite no campo " .. key .. "."
             end
+
             validated[key] = value
         elseif key == "AimPart" or key == "SilentPart" then
             if not validPartNames[value] then
@@ -1546,6 +1673,7 @@ local function importConfig()
         local ok, message = installSilentHook()
         silentStatus.Text = message
         silentStatus.TextColor3 = ok and GREEN or RED
+
         if not ok then
             config.SilentEnabled = false
             refreshConfigUI()
@@ -1603,6 +1731,7 @@ connect(UserInputService.InputChanged, function(input)
     if dragState and input.UserInputType == Enum.UserInputType.MouseMovement then
         local delta = input.Position - dragState.pointer
         local start = dragState.panel
+
         panel.Position = UDim2.new(
             start.X.Scale,
             start.X.Offset + delta.X,
