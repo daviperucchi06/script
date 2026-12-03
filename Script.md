@@ -1042,8 +1042,65 @@ connect(closeButton.Activated, function()
     setMinimized(true)
 end)
 
+local restoreDragState
+local restoreDragMoved = false
+
+connect(restoreButton.InputBegan, function(input)
+    if input.UserInputType ~= Enum.UserInputType.MouseButton1
+        and input.UserInputType ~= Enum.UserInputType.Touch
+    then
+        return
+    end
+
+    restoreDragMoved = false
+    restoreDragState = {
+        input = input,
+        pointer = input.Position,
+        position = restoreButton.Position,
+    }
+end)
+
+connect(UserInputService.InputChanged, function(input)
+    if not restoreDragState then
+        return
+    end
+
+    local isMouseMove = input.UserInputType == Enum.UserInputType.MouseMovement
+    local isTouchMove = restoreDragState.input.UserInputType == Enum.UserInputType.Touch
+        and input == restoreDragState.input
+    if not isMouseMove and not isTouchMove then
+        return
+    end
+
+    local delta = input.Position - restoreDragState.pointer
+    if delta.Magnitude >= 3 then
+        restoreDragMoved = true
+    end
+
+    local camera = workspace.CurrentCamera
+    local viewport = camera and camera.ViewportSize or Vector2.new(1920, 1080)
+    local start = restoreDragState.position
+    local x = start.X.Offset + delta.X
+    local y = start.Y.Offset + delta.Y
+    x = math.clamp(x, 0, math.max(viewport.X - restoreButton.AbsoluteSize.X, 0))
+    y = math.clamp(y, 0, math.max(viewport.Y - restoreButton.AbsoluteSize.Y, 0))
+    restoreButton.Position = UDim2.fromOffset(x, y)
+end)
+
+connect(UserInputService.InputEnded, function(input)
+    if restoreDragState and (
+        input == restoreDragState.input
+        or input.UserInputType == Enum.UserInputType.MouseButton1
+    ) then
+        restoreDragState = nil
+    end
+end)
+
 connect(restoreButton.Activated, function()
-    setMinimized(false)
+    if not restoreDragMoved then
+        setMinimized(false)
+    end
+    restoreDragMoved = false
 end)
 
 local rail = makeInstance("Frame", {
@@ -1142,72 +1199,45 @@ local previewStage = makeInstance("Frame", {
 addCorner(previewStage, 10)
 local previewStageStroke = addStroke(previewStage, Color3.fromRGB(110, 116, 128), 1.5, 0.05)
 
-local previewViewport = makeInstance("ViewportFrame", {
-    Name = "WallhackPreviewViewport",
+local previewCharacter = makeInstance("Frame", {
+    Name = "PreviewRobloxCharacter",
     Size = UDim2.fromScale(1, 1),
     BackgroundTransparency = 1,
-    Ambient = Color3.fromRGB(190, 195, 205),
-    LightColor = Color3.fromRGB(255, 255, 255),
-    LightDirection = Vector3.new(-1, -1, -1),
-    ZIndex = 1,
+    ZIndex = 2,
 }, previewStage)
-local previewCamera = Instance.new("Camera")
-previewCamera.FieldOfView = 35
-previewCamera.Parent = previewViewport
-previewViewport.CurrentCamera = previewCamera
 
-local previewWorld = Instance.new("WorldModel")
-previewWorld.Parent = previewViewport
-
-local previewModel
-local function refreshPreviewModel()
-    if previewModel then
-        previewModel:Destroy()
-        previewModel = nil
-    end
-
-    local character = LocalPlayer.Character
-    if not character or not character.Parent then
-        return
-    end
-
-    local previousArchivable = character.Archivable
-    character.Archivable = true
-    local cloned, clone = pcall(function()
-        return character:Clone()
-    end)
-    character.Archivable = previousArchivable
-
-    if not cloned or not clone then
-        return
-    end
-
-    for _, descendant in ipairs(clone:GetDescendants()) do
-        if descendant:IsA("Script") or descendant:IsA("LocalScript") or descendant:IsA("ModuleScript") then
-            descendant:Destroy()
-        elseif descendant:IsA("BasePart") then
-            descendant.Anchored = true
-            descendant.CanCollide = false
-            descendant.CanTouch = false
-            descendant.CanQuery = false
-        elseif descendant:IsA("Animator") then
-            descendant:Destroy()
-        end
-    end
-
-    clone.Parent = previewWorld
-    clone:PivotTo(CFrame.new(0, 0, 0) * CFrame.Angles(0, math.rad(180), 0))
-
-    local boundsCFrame, boundsSize = clone:GetBoundingBox()
-    local focus = boundsCFrame.Position
-    local halfHeight = math.max(boundsSize.Y * 0.5, 1)
-    local viewDistance = halfHeight / math.tan(math.rad(previewCamera.FieldOfView * 0.5)) * 1.12
-    previewCamera.CFrame = CFrame.lookAt(
-        focus + Vector3.new(0, boundsSize.Y * 0.015, viewDistance),
-        focus
-    )
-    previewModel = clone
+local function makePreviewPart(name, position, size, color, corner)
+    local part = makeInstance("Frame", {
+        Name = name,
+        Position = position,
+        Size = size,
+        BackgroundColor3 = color,
+        BorderSizePixel = 0,
+        ZIndex = 2,
+    }, previewCharacter)
+    addCorner(part, corner or 4)
+    return part
 end
+
+local previewHair = makePreviewPart("Hair", UDim2.new(0.405, 0, 0.105, 0), UDim2.new(0.19, 0, 0.035, 0), Color3.fromRGB(45, 39, 35), 5)
+local previewAvatarHead = makePreviewPart("Head", UDim2.new(0.405, 0, 0.13, 0), UDim2.new(0.19, 0, 0.14, 0), Color3.fromRGB(215, 177, 142), 7)
+local previewTorso = makePreviewPart("Torso", UDim2.new(0.34, 0, 0.285, 0), UDim2.new(0.32, 0, 0.30, 0), Color3.fromRGB(191, 199, 203), 7)
+local previewLeftArm = makePreviewPart("LeftArm", UDim2.new(0.205, 0, 0.30, 0), UDim2.new(0.12, 0, 0.31, 0), Color3.fromRGB(215, 177, 142), 6)
+local previewRightArm = makePreviewPart("RightArm", UDim2.new(0.675, 0, 0.30, 0), UDim2.new(0.12, 0, 0.31, 0), Color3.fromRGB(215, 177, 142), 6)
+local previewLeftLeg = makePreviewPart("LeftLeg", UDim2.new(0.365, 0, 0.575, 0), UDim2.new(0.125, 0, 0.31, 0), Color3.fromRGB(55, 84, 117), 5)
+local previewRightLeg = makePreviewPart("RightLeg", UDim2.new(0.51, 0, 0.575, 0), UDim2.new(0.125, 0, 0.31, 0), Color3.fromRGB(55, 84, 117), 5)
+local previewLeftFoot = makePreviewPart("LeftFoot", UDim2.new(0.35, 0, 0.875, 0), UDim2.new(0.15, 0, 0.045, 0), Color3.fromRGB(35, 38, 44), 4)
+local previewRightFoot = makePreviewPart("RightFoot", UDim2.new(0.50, 0, 0.875, 0), UDim2.new(0.15, 0, 0.045, 0), Color3.fromRGB(35, 38, 44), 4)
+
+local previewBoxOutline = makeInstance("Frame", {
+    Name = "EspBoxOutlinePreview",
+    Position = UDim2.new(0.17, 0, 0.075, 0),
+    Size = UDim2.new(0.66, 0, 0.86, 0),
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+    ZIndex = 3,
+}, previewStage)
+local previewBoxOutlineStroke = addStroke(previewBoxOutline, Color3.fromRGB(0, 0, 0), 3.5, 0)
 
 local previewBox = makeInstance("Frame", {
     Name = "EspBoxPreview",
@@ -1215,7 +1245,7 @@ local previewBox = makeInstance("Frame", {
     Size = UDim2.new(0.64, 0, 0.89, 0),
     BackgroundTransparency = 1,
     BorderSizePixel = 0,
-    ZIndex = 3,
+    ZIndex = 4,
 }, previewStage)
 local previewBoxStroke = addStroke(previewBox, RED, 1.5, 0)
 
@@ -1297,134 +1327,84 @@ end
 
 refreshPreviewVisuals = function()
     local enabled = config.EspEnabled
-    local espColor = getEspColor()
-    previewBoxStroke.Color = espColor
+    local color = getEspColor()
+    local stageWidth = previewStage.AbsoluteSize.X
+    local stageHeight = previewStage.AbsoluteSize.Y
+    if stageWidth <= 0 or stageHeight <= 0 then
+        return
+    end
+
+    previewBox.Position = UDim2.new(0.17, 0, 0.075, 0)
+    previewBox.Size = UDim2.new(0.66, 0, 0.86, 0)
+    previewBox.Visible = enabled and config.EspBoxes
+    previewBoxOutline.Position = previewBox.Position
+    previewBoxOutline.Size = previewBox.Size
+    previewBoxOutline.Visible = previewBox.Visible
+    previewBoxOutlineStroke.Thickness = config.EspBoxThickness + 2
+    previewBoxStroke.Color = color
     previewBoxStroke.Thickness = config.EspBoxThickness
-    previewHeadStroke.Color = espColor
-    previewHeadStroke.Thickness = config.EspSkeletonThickness
-    previewTracer.Visible = enabled and config.EspTracers
-    previewHealthBack.Visible = enabled and config.EspHealth
-    previewHealthFill.Visible = enabled and config.EspHealth
-    previewHealthFill.BackgroundColor3 = espColor
+
     previewEspName.Visible = enabled and config.EspNames
     previewEspName.Text = LocalPlayer.DisplayName ~= LocalPlayer.Name
         and (LocalPlayer.DisplayName .. "  @" .. LocalPlayer.Name)
         or LocalPlayer.Name
-    previewEspName.TextColor3 = espColor
+    previewEspName.TextColor3 = color
+
     previewDistance.Visible = enabled and config.EspDistance
-    previewDistance.TextColor3 = espColor
+    previewDistance.TextColor3 = color
 
-    if not previewModel then
-        previewBox.Visible = false
-        previewHeadMarker.Visible = false
-        for _, line in ipairs(previewSkeletonLines) do
-            line.Visible = false
-        end
-        return
-    end
+    previewHeadMarker.Position = UDim2.new(0.405, 0, 0.13, 0)
+    previewHeadMarker.Size = UDim2.new(0.19, 0, 0.14, 0)
+    previewHeadMarker.Visible = enabled and config.EspSkeleton
+    previewHeadStroke.Color = color
+    previewHeadStroke.Thickness = config.EspSkeletonThickness
 
-    local viewportSize = previewStage.AbsoluteSize
-    if viewportSize.X <= 0 or viewportSize.Y <= 0 then
-        previewBox.Visible = false
-        previewHeadMarker.Visible = false
-        for _, line in ipairs(previewSkeletonLines) do
-            line.Visible = false
-        end
-        return
-    end
+    local skeleton = {
+        { 0.50, 0.25, 0.50, 0.32 },
+        { 0.50, 0.32, 0.50, 0.55 },
+        { 0.50, 0.34, 0.30, 0.36 },
+        { 0.30, 0.36, 0.27, 0.50 },
+        { 0.27, 0.50, 0.26, 0.61 },
+        { 0.50, 0.34, 0.70, 0.36 },
+        { 0.70, 0.36, 0.73, 0.50 },
+        { 0.73, 0.50, 0.74, 0.61 },
+        { 0.50, 0.55, 0.50, 0.60 },
+        { 0.50, 0.60, 0.43, 0.75 },
+        { 0.43, 0.75, 0.42, 0.89 },
+        { 0.50, 0.60, 0.57, 0.75 },
+        { 0.57, 0.75, 0.58, 0.89 },
+    }
 
-    local boundsCFrame, boundsSize = previewModel:GetBoundingBox()
-    local half = boundsSize * 0.5
-    local minX, minY = math.huge, math.huge
-    local maxX, maxY = -math.huge, -math.huge
-
-    for xSign = -1, 1, 2 do
-        for ySign = -1, 1, 2 do
-            for zSign = -1, 1, 2 do
-                local localCorner = Vector3.new(half.X * xSign, half.Y * ySign, half.Z * zSign)
-                local worldCorner = boundsCFrame:PointToWorldSpace(localCorner)
-                local screen = previewCamera:WorldToViewportPoint(worldCorner)
-                if screen.Z > 0 then
-                    minX = math.min(minX, screen.X)
-                    minY = math.min(minY, screen.Y)
-                    maxX = math.max(maxX, screen.X)
-                    maxY = math.max(maxY, screen.Y)
-                end
-            end
-        end
-    end
-
-    local validBounds = minX < maxX and minY < maxY
-    previewBox.Visible = enabled and config.EspBoxes and validBounds
-    if validBounds then
-        previewBox.Position = UDim2.fromOffset(minX, minY)
-        previewBox.Size = UDim2.fromOffset(maxX - minX, maxY - minY)
-    end
-
-    local humanoid = previewModel:FindFirstChildOfClass("Humanoid")
-    local bones = humanoid and humanoid.RigType == Enum.HumanoidRigType.R15 and R15_BONES or R6_BONES
     for index, line in ipairs(previewSkeletonLines) do
-        local bone = bones[index]
-        local firstPart = bone and previewModel:FindFirstChild(bone[1])
-        local secondPart = bone and previewModel:FindFirstChild(bone[2])
-        local lineVisible = enabled and config.EspSkeleton
-            and firstPart and secondPart
-            and firstPart:IsA("BasePart") and secondPart:IsA("BasePart")
-
-        line.Visible = lineVisible == true
-        if lineVisible then
-            local firstScreen = previewCamera:WorldToViewportPoint(firstPart.Position)
-            local secondScreen = previewCamera:WorldToViewportPoint(secondPart.Position)
-            line.Visible = firstScreen.Z > 0 and secondScreen.Z > 0
-            if line.Visible then
-                setPreviewLine(
-                    line,
-                    firstScreen.X / viewportSize.X,
-                    firstScreen.Y / viewportSize.Y,
-                    secondScreen.X / viewportSize.X,
-                    secondScreen.Y / viewportSize.Y,
-                    config.EspSkeletonThickness,
-                    espColor
-                )
-            end
+        local points = skeleton[index]
+        line.Visible = enabled and config.EspSkeleton and points ~= nil
+        if points then
+            setPreviewLine(
+                line,
+                points[1], points[2], points[3], points[4],
+                config.EspSkeletonThickness,
+                color
+            )
         end
     end
 
-    local head = previewModel:FindFirstChild("Head")
-    previewHeadMarker.Visible = enabled and config.EspSkeleton and head ~= nil and head:IsA("BasePart")
-    if previewHeadMarker.Visible then
-        local headCenter = previewCamera:WorldToViewportPoint(head.Position)
-        local headEdge = previewCamera:WorldToViewportPoint(
-            head.Position + previewCamera.CFrame.RightVector * (head.Size.X * 0.5)
-        )
-        if headCenter.Z > 0 and headEdge.Z > 0 then
-            local radius = math.max((Vector2.new(headCenter.X, headCenter.Y) - Vector2.new(headEdge.X, headEdge.Y)).Magnitude, 2)
-            previewHeadMarker.Position = UDim2.fromOffset(headCenter.X - radius, headCenter.Y - radius)
-            previewHeadMarker.Size = UDim2.fromOffset(radius * 2, radius * 2)
-        else
-            previewHeadMarker.Visible = false
-        end
+    local healthRatio = 1
+    local humanoid = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        healthRatio = math.clamp(humanoid.Health / math.max(humanoid.MaxHealth, 1), 0, 1)
     end
+    previewHealthBack.Visible = enabled and config.EspHealth
+    previewHealthFill.Visible = enabled and config.EspHealth
+    previewHealthFill.BackgroundColor3 = color
+    previewHealthFill.Position = UDim2.new(0.125, 1, 0.08 + 0.84 * (1 - healthRatio), 0)
+    previewHealthFill.Size = UDim2.new(0, 3, 0.84 * healthRatio, 0)
 
-    local localHumanoid = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
-    if localHumanoid then
-        local healthRatio = math.clamp(localHumanoid.Health / math.max(localHumanoid.MaxHealth, 1), 0, 1)
-        previewHealthFill.Position = UDim2.new(0.125, 1, 0.08 + 0.84 * (1 - healthRatio), 0)
-        previewHealthFill.Size = UDim2.new(0, 3, 0.84 * healthRatio, 0)
-    end
-
+    previewTracer.Visible = enabled and config.EspTracers
+    previewTracer.BackgroundColor3 = color
     if previewTracer.Visible then
-        local targetY = validBounds and maxY / math.max(viewportSize.Y, 1) or 0.91
-        setPreviewLine(previewTracer, 0.5, 0.98, 0.5, targetY, config.EspTracerThickness, espColor)
+        setPreviewLine(previewTracer, 0.5, 0.98, 0.5, 0.94, config.EspTracerThickness, color)
     end
 end
-
-task.spawn(refreshPreviewModel)
-connect(LocalPlayer.CharacterAdded, function()
-    task.wait(0.25)
-    refreshPreviewModel()
-end)
-
 local function makePage(name)
     local page = makeInstance("ScrollingFrame", {
         Name = name,
@@ -1661,7 +1641,7 @@ addSlider(aimPage, "Azul", "AimFovColorB", 0, 255, 1)
 local miscPage = makePage("MISC")
 addSection(miscPage, "MISC  /  MOVIMENTO")
 addToggle(miscPage, "Spinbot", "SpinbotEnabled", "Gira o personagem enquanto estiver ativado.")
-addSlider(miscPage, "Velocidade", "SpinbotSpeed", 60, 1440, 30, " °/s")
+addSlider(miscPage, "Velocidade", "SpinbotSpeed", 60, 3600, 30, " °/s")
 addToggle(miscPage, "Sentido inverso", "SpinbotReverse", "Inverte a direção da rotação.")
 addToggle(miscPage, "Jitter de velocidade", "SpinbotJitter", "Varia a velocidade em intervalos curtos.")
 addSlider(miscPage, "Intensidade do jitter", "SpinbotJitterAmount", 0, 100, 1, "%")
@@ -1741,7 +1721,7 @@ local numericRanges = {
     EspSkeletonThickness = { 1, 5 },
     EspBoxThickness = { 1, 5 },
     EspTracerThickness = { 1, 5 },
-    SpinbotSpeed = { 60, 1440 },
+    SpinbotSpeed = { 60, 3600 },
     SpinbotJitterAmount = { 0, 100 },
 }
 
