@@ -29,7 +29,7 @@ local defaultConfig = {
     EspNames = true,
     EspHealth = true,
     EspDistance = true,
-    EspTracers = false,
+    EspTracers = true,
     EspTeamCheck = true,
     EspMaxDistance = 1500,
 
