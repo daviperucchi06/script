@@ -58,6 +58,10 @@ local defaultConfig = {
     EspBoxThickness = 1.5,
     EspTracerThickness = 1.5,
     SpinbotEnabled = false,
+    SpinbotSpeed = 720,
+    SpinbotReverse = false,
+    SpinbotJitter = false,
+    SpinbotJitterAmount = 25,
 }
 
 local config = table.clone(defaultConfig)
@@ -81,6 +85,8 @@ local spinbotState = {
     humanoid = nil,
     autoRotate = nil,
     angle = 0,
+    jitterElapsed = 0,
+    jitterScale = 1,
 }
 
 local RED = Color3.fromRGB(39, 184, 238)
@@ -704,6 +710,8 @@ stopSpinbot = function()
     spinbotState.humanoid = nil
     spinbotState.autoRotate = nil
     spinbotState.angle = 0
+    spinbotState.jitterElapsed = 0
+    spinbotState.jitterScale = 1
 end
 
 local function updateSpinbot(deltaTime)
@@ -726,10 +734,28 @@ local function updateSpinbot(deltaTime)
         spinbotState.humanoid = humanoid
         spinbotState.autoRotate = humanoid.AutoRotate
         spinbotState.angle = 0
+        spinbotState.jitterElapsed = 0
+        spinbotState.jitterScale = 1
         humanoid.AutoRotate = false
     end
 
-    spinbotState.angle = (spinbotState.angle + math.rad(720) * math.max(deltaTime or 0, 0)) % (math.pi * 2)
+    local dt = math.max(deltaTime or 0, 0)
+    if config.SpinbotJitter then
+        spinbotState.jitterElapsed += dt
+        if spinbotState.jitterElapsed >= 0.15 then
+            local jitter = math.clamp(config.SpinbotJitterAmount, 0, 100) / 100
+            spinbotState.jitterScale = 1 + (math.random() * 2 - 1) * jitter
+            spinbotState.jitterElapsed = 0
+        end
+    else
+        spinbotState.jitterElapsed = 0
+        spinbotState.jitterScale = 1
+    end
+
+    local direction = config.SpinbotReverse and -1 or 1
+    spinbotState.angle = (spinbotState.angle
+        + math.rad(config.SpinbotSpeed) * spinbotState.jitterScale * direction * dt)
+        % (math.pi * 2)
     local position = root.Position
     root.CFrame = CFrame.new(position) * CFrame.Angles(0, spinbotState.angle, 0)
 end
@@ -938,17 +964,42 @@ minimizeButton.Position = UDim2.new(1, -78, 0, 9)
 minimizeButton.TextSize = 18
 minimizeButton.BackgroundColor3 = Color3.fromRGB(55, 23, 29)
 
+local restoreIconBase64 = [[
+iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAMAAABEpIrGAAAAjVBMVEVHcEz09PT////////////19/n////////////////29vb////////7/P3////5+fn5+fni4uL////////w9PnW1tbKysr////Q0NDKysrJycnKysrAwMD////s7Oy52//R5/9zuv/m8v+JxP+r0/97vv+s1P+BwP+s1P+l0f/I4v/f39/e3t7Dw8PS0tIjPj13AAAAL3RSTlMAEUOBvWMHU87/mu/9/tu2bx+fI//1fTX/k/9FN4f6//////+v////4//9tu5zftHXhpsAAADvSURBVHgBzdFVgoMwEAbgqSA/JHX3wLI4978dnllpDtDvLTpGH2Yync0tatm2Te8cF4BHjuf6AkIulqv1n2MfApAbMAEsLNLmMBPDla2A0W5/mFDrCCNxOlNvDSN5udLAh9HlRoM7BAweVxo9Xxi9JJg808hSatgPQhWC7Un7iqJvtJ4qjtWLA6xJS6J2f5eqKI7j6KkDXIllKlZyp+IOX/BWLml+GAZA2n7AIToWae6wEXc3lOQciN0xaLNQGQw5bHkyWQDtTMw46Zx+m+AfMZ6zKf7Y8f/sKMBkcaN39mb8fFeUZGY7m/kyr270kRq6rxw1Co+6PwAAAABJRU5ErkJggg==
+]]
+
+local function decodeBase64(encoded)
+    local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    local output = {}
+    local accumulator = 0
+    local bitCount = 0
+
+    for character in encoded:gmatch("[A-Za-z0-9+/]") do
+        local value = alphabet:find(character, 1, true) - 1
+        accumulator = accumulator * 64 + value
+        bitCount += 6
+
+        if bitCount >= 8 then
+            bitCount -= 8
+            local byte = math.floor(accumulator / (2 ^ bitCount)) % 256
+            output[#output + 1] = string.char(byte)
+            accumulator %= 2 ^ bitCount
+        end
+    end
+
+    return table.concat(output)
+end
+
+local iconPath = "PIRUKISX_restore.png"
+if type(writefile) == "function" then
+    pcall(writefile, iconPath, decodeBase64(restoreIconBase64))
+end
+
 local iconAsset
 if type(getcustomasset) == "function" then
-    for _, path in ipairs({
-        "C:\\Users\\davip\\OneDrive\\Imagens\\pitoco.png",
-        "pitoco.png",
-    }) do
-        local ok, result = pcall(getcustomasset, path)
-        if ok and type(result) == "string" and result ~= "" then
-            iconAsset = result
-            break
-        end
+    local ok, result = pcall(getcustomasset, iconPath)
+    if ok and type(result) == "string" and result ~= "" then
+        iconAsset = result
     end
 end
 
@@ -974,7 +1025,7 @@ fallbackIcon.ZIndex = 101
 fallbackIcon.Visible = iconAsset == nil
 
 if not iconAsset then
-    warn("[PIRUKISX] pitoco.png não encontrado. Coloque-o no workspace do Solara.")
+    warn("[PIRUKISX] Não foi possível carregar o ícone do botão de restauração.")
 end
 
 local function setMinimized(minimized)
@@ -1610,6 +1661,10 @@ addSlider(aimPage, "Azul", "AimFovColorB", 0, 255, 1)
 local miscPage = makePage("MISC")
 addSection(miscPage, "MISC  /  MOVIMENTO")
 addToggle(miscPage, "Spinbot", "SpinbotEnabled", "Gira o personagem enquanto estiver ativado.")
+addSlider(miscPage, "Velocidade", "SpinbotSpeed", 60, 1440, 30, " °/s")
+addToggle(miscPage, "Sentido inverso", "SpinbotReverse", "Inverte a direção da rotação.")
+addToggle(miscPage, "Jitter de velocidade", "SpinbotJitter", "Varia a velocidade em intervalos curtos.")
+addSlider(miscPage, "Intensidade do jitter", "SpinbotJitterAmount", 0, 100, 1, "%")
 
 local configPage = makePage("CONFIG")
 addSection(configPage, "CONFIG  /  JSON")
@@ -1686,6 +1741,8 @@ local numericRanges = {
     EspSkeletonThickness = { 1, 5 },
     EspBoxThickness = { 1, 5 },
     EspTracerThickness = { 1, 5 },
+    SpinbotSpeed = { 60, 1440 },
+    SpinbotJitterAmount = { 0, 100 },
 }
 
 local validPartNames = {
