@@ -1,18 +1,25 @@
--- Redline — ESP e aim configuráveis para Solara V3
--- Botão direito: segurar para mirar
--- F4: minimizar/restaurar | F5: alternar ESP | F6: alternar aim
--- Configs: aba CONFIG; arquivos ficam em RedlineConfigs no workspace do Solara.
+-- PIRUKISX urban_reload v1
+-- Solara V3
+--
+-- F4: minimizar/restaurar painel
+-- F5: alternar ESP
+-- F6: alternar aim visível
+-- Aim visível: segure botão direito
+--
+-- Silent aim: hook de Camera:ViewportPointToRay / ScreenPointToRay.
+-- Configurações: aba CONFIG, arquivos em RedlineConfigs/ no workspace do Solara.
+-- Ícone: tente colocar pitoco.png no workspace do Solara se o caminho OneDrive falhar.
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local HttpService = game:GetService("HttpService")
 
-local localPlayer = Players.LocalPlayer
+local LocalPlayer = Players.LocalPlayer
 
 local env = (type(getgenv) == "function" and getgenv()) or _G
-if type(env.__REDLINE_CLEANUP) == "function" then
-    pcall(env.__REDLINE_CLEANUP)
+if type(env.__PIRUKISX_CLEANUP) == "function" then
+    pcall(env.__PIRUKISX_CLEANUP)
 end
 
 local defaultConfig = {
@@ -33,16 +40,30 @@ local defaultConfig = {
     AimFov = 140,
     AimSmooth = 0,
     AimMaxDistance = 1500,
+
+    SilentEnabled = false,
+    SilentUseFOV = true,
+    SilentMaxDistance = 350,
+    SilentTeamCheck = true,
+    SilentWallCheck = false,
+    SilentPart = "Head",
+    SilentHitChance = 100,
+    SilentFOV = 130,
+    SilentPrediction = 0,
 }
 
 local config = table.clone(defaultConfig)
+
 local running = true
 local aimHeld = false
 local uiVisible = true
 local connections = {}
 local drawings = {}
 local espObjects = {}
+local espErrors = {}
+local frameErrorReported = false
 local configRefreshers = {}
+local activeTab = "ESP"
 
 local RED = Color3.fromRGB(235, 42, 55)
 local DARK_RED = Color3.fromRGB(105, 18, 27)
@@ -50,6 +71,7 @@ local PANEL = Color3.fromRGB(15, 16, 19)
 local ROW = Color3.fromRGB(29, 30, 36)
 local TEXT = Color3.fromRGB(240, 240, 244)
 local MUTED = Color3.fromRGB(155, 158, 168)
+local GREEN = Color3.fromRGB(110, 220, 145)
 
 local R15_BONES = {
     { "Head", "UpperTorso" },
@@ -86,26 +108,6 @@ local function connect(signal, callback)
     return connection
 end
 
-local function visitDrawings(value, callback)
-    if type(value) == "table" then
-        for _, child in pairs(value) do
-            visitDrawings(child, callback)
-        end
-    else
-        pcall(callback, value)
-    end
-end
-
-local function hideObjects(objects)
-    if not objects then
-        return
-    end
-
-    visitDrawings(objects, function(drawing)
-        drawing.Visible = false
-    end)
-end
-
 local function removeDrawing(drawing)
     if drawing then
         pcall(function()
@@ -114,12 +116,44 @@ local function removeDrawing(drawing)
     end
 end
 
+local function setDrawingVisible(drawing, visible)
+    if drawing then
+        pcall(function()
+            drawing.Visible = visible
+        end)
+    end
+end
+
+local function hideObjects(objects)
+    if not objects then
+        return
+    end
+
+    for key, value in pairs(objects) do
+        if key == "skeletonLines" then
+            for _, line in ipairs(value) do
+                setDrawingVisible(line, false)
+            end
+        else
+            setDrawingVisible(value, false)
+        end
+    end
+end
+
 local function destroyObjects(objects)
     if not objects then
         return
     end
 
-    visitDrawings(objects, removeDrawing)
+    for key, value in pairs(objects) do
+        if key == "skeletonLines" then
+            for _, line in ipairs(value) do
+                removeDrawing(line)
+            end
+        else
+            removeDrawing(value)
+        end
+    end
 end
 
 local function cleanup()
@@ -129,6 +163,11 @@ local function cleanup()
 
     running = false
     aimHeld = false
+
+    local hookState = env.__PIRUKISX_SILENT_HOOK
+    if hookState then
+        hookState.config = { SilentEnabled = false }
+    end
 
     for _, connection in ipairs(connections) do
         pcall(function()
@@ -147,17 +186,17 @@ local function cleanup()
     end
     table.clear(drawings)
 
-    if env.__REDLINE_GUI then
+    if env.__PIRUKISX_GUI then
         pcall(function()
-            env.__REDLINE_GUI:Destroy()
+            env.__PIRUKISX_GUI:Destroy()
         end)
     end
 
-    env.__REDLINE_GUI = nil
-    env.__REDLINE_CLEANUP = nil
+    env.__PIRUKISX_GUI = nil
+    env.__PIRUKISX_CLEANUP = nil
 end
 
-env.__REDLINE_CLEANUP = cleanup
+env.__PIRUKISX_CLEANUP = cleanup
 
 local function makeDrawing(kind)
     local drawing = Drawing.new(kind)
@@ -195,18 +234,11 @@ local function getAliveHumanoid(character)
     return nil
 end
 
-local function sameEspTeam(player)
-    return config.EspTeamCheck
-        and localPlayer.Team ~= nil
+local function isSameTeam(player, enabled)
+    return enabled
+        and LocalPlayer.Team ~= nil
         and player.Team ~= nil
-        and player.Team == localPlayer.Team
-end
-
-local function sameAimTeam(player)
-    return config.AimTeamCheck
-        and localPlayer.Team ~= nil
-        and player.Team ~= nil
-        and player.Team == localPlayer.Team
+        and player.Team == LocalPlayer.Team
 end
 
 local function ensureEspObjects(player)
@@ -323,6 +355,7 @@ local function updateSkeleton(objects, camera, character, humanoid)
 
     for _, bone in ipairs(bones) do
         lineIndex += 1
+
         local line = objects.skeletonLines[lineIndex]
         local firstPart = character:FindFirstChild(bone[1])
         local secondPart = character:FindFirstChild(bone[2])
@@ -351,27 +384,30 @@ local function updateSkeleton(objects, camera, character, humanoid)
     end
 
     local head = character:FindFirstChild("Head")
-    if head and head:IsA("BasePart") then
-        local center = camera:WorldToViewportPoint(head.Position)
-        local edge = camera:WorldToViewportPoint(
-            head.Position + camera.CFrame.RightVector * (head.Size.X * 0.5)
-        )
-
-        if center.Z > 0 and edge.Z > 0 then
-            local radius = math.clamp(
-                (Vector2.new(center.X, center.Y) - Vector2.new(edge.X, edge.Y)).Magnitude,
-                2,
-                50
-            )
-            objects.headCircle.Position = Vector2.new(center.X, center.Y)
-            objects.headCircle.Radius = radius
-            objects.headCircle.Visible = true
-        else
-            objects.headCircle.Visible = false
-        end
-    else
+    if not head or not head:IsA("BasePart") then
         objects.headCircle.Visible = false
+        return
     end
+
+    local center = camera:WorldToViewportPoint(head.Position)
+    local edge = camera:WorldToViewportPoint(
+        head.Position + camera.CFrame.RightVector * (head.Size.X * 0.5)
+    )
+
+    if center.Z <= 0 or edge.Z <= 0 then
+        objects.headCircle.Visible = false
+        return
+    end
+
+    local radius = math.clamp(
+        (Vector2.new(center.X, center.Y) - Vector2.new(edge.X, edge.Y)).Magnitude,
+        2,
+        50
+    )
+
+    objects.headCircle.Position = Vector2.new(center.X, center.Y)
+    objects.headCircle.Radius = radius
+    objects.headCircle.Visible = true
 end
 
 local function updateEsp(player, camera, localRoot)
@@ -381,11 +417,10 @@ local function updateEsp(player, camera, localRoot)
     local root = getRoot(character)
 
     if not config.EspEnabled
-        or player == localPlayer
         or not humanoid
         or not root
         or not localRoot
-        or sameEspTeam(player)
+        or isSameTeam(player, config.EspTeamCheck)
     then
         hideObjects(objects)
         return
@@ -400,7 +435,9 @@ local function updateEsp(player, camera, localRoot)
     if config.EspSkeleton then
         updateSkeleton(objects, camera, character, humanoid)
     else
-        hideObjects(objects.skeletonLines)
+        for _, line in ipairs(objects.skeletonLines) do
+            line.Visible = false
+        end
         objects.headCircle.Visible = false
     end
 
@@ -451,56 +488,56 @@ local function updateEsp(player, camera, localRoot)
     end
 end
 
-local function getAimPart(character)
+local function getAimPart(character, partName)
     if not character then
         return nil
     end
 
-    if config.AimPart == "HumanoidRootPart" then
+    if partName == "HumanoidRootPart" then
         return getRoot(character)
+    elseif partName == "UpperTorso" then
+        return character:FindFirstChild("UpperTorso")
+            or character:FindFirstChild("Torso")
     end
 
     return character:FindFirstChild("Head")
 end
 
-local function isFocused()
-    if type(isrbxactive) ~= "function" then
-        return true
-    end
-
-    local ok, active = pcall(isrbxactive)
-    return ok and active == true
-end
-
-local function hasLineOfSight(camera, targetCharacter, targetPart)
-    local localCharacter = localPlayer.Character
+local function isVisible(targetPart, targetCharacter)
+    local localCharacter = LocalPlayer.Character
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
     params.FilterDescendantsInstances = localCharacter and { localCharacter } or {}
     params.IgnoreWater = true
 
-    local origin = camera.CFrame.Position
+    local origin = workspace.CurrentCamera.CFrame.Position
     local direction = targetPart.Position - origin
     local result = workspace:Raycast(origin, direction, params)
 
     return result == nil or result.Instance:IsDescendantOf(targetCharacter)
 end
 
-local function acquireAimTarget(camera, localRoot, center)
+local function acquireTarget(settings, camera, center)
+    local localCharacter = LocalPlayer.Character
+    local localRoot = getRoot(localCharacter)
+    if not localRoot then
+        return nil
+    end
+
     local bestPart = nil
-    local bestScreenDistance = config.AimFov
+    local bestScreenDistance = settings.UseFOV and settings.FOV or math.huge
 
     for _, player in ipairs(Players:GetPlayers()) do
-        if player ~= localPlayer and not sameAimTeam(player) then
+        if player ~= LocalPlayer and not isSameTeam(player, settings.TeamCheck) then
             local character = player.Character
             local humanoid = getAliveHumanoid(character)
             local root = getRoot(character)
-            local part = getAimPart(character)
+            local part = getAimPart(character, settings.Part)
 
             if humanoid and root and part then
                 local worldDistance = (root.Position - localRoot.Position).Magnitude
 
-                if worldDistance <= config.AimMaxDistance then
+                if worldDistance <= settings.MaxDistance then
                     local projected = camera:WorldToViewportPoint(part.Position)
 
                     if projected.Z > 0 then
@@ -508,13 +545,16 @@ local function acquireAimTarget(camera, localRoot, center)
                             Vector2.new(projected.X, projected.Y) - center
                         ).Magnitude
 
-                        if screenDistance <= bestScreenDistance then
-                            local visible = not config.AimVisibleCheck
-                                or hasLineOfSight(camera, character, part)
+                        local withinFov = not settings.UseFOV
+                            or screenDistance <= settings.FOV
+
+                        if withinFov and screenDistance < bestScreenDistance then
+                            local visible = not settings.WallCheck
+                                or isVisible(part, character)
 
                             if visible then
-                                bestScreenDistance = screenDistance
                                 bestPart = part
+                                bestScreenDistance = screenDistance
                             end
                         end
                     end
@@ -526,58 +566,173 @@ local function acquireAimTarget(camera, localRoot, center)
     return bestPart
 end
 
-local function roundPixel(value)
-    if value >= 0 then
-        return math.floor(value + 0.5)
+local function getSilentTarget()
+    if not config.SilentEnabled then
+        return nil
     end
-    return math.ceil(value - 0.5)
-end
 
-local function updateFrame()
-    if not running then
-        return
+    if math.random(1, 100) > config.SilentHitChance then
+        return nil
     end
 
     local camera = workspace.CurrentCamera
     if not camera then
-        fovCircle.Visible = false
-        return
+        return nil
     end
 
-    -- A projeção do ESP, do FOV e do alvo usa o mesmo espaço do Drawing.
-    local center = camera.ViewportSize * 0.5
-    fovCircle.Position = center
-    fovCircle.Radius = config.AimFov
-    fovCircle.Visible = config.AimEnabled and config.AimShowFov
+    return acquireTarget({
+        UseFOV = config.SilentUseFOV,
+        FOV = config.SilentFOV,
+        MaxDistance = config.SilentMaxDistance,
+        TeamCheck = config.SilentTeamCheck,
+        WallCheck = config.SilentWallCheck,
+        Part = config.SilentPart,
+    }, camera, camera.ViewportSize * 0.5)
+end
 
-    local localCharacter = localPlayer.Character
-    local localHumanoid = getAliveHumanoid(localCharacter)
-    local localRoot = localHumanoid and getRoot(localCharacter) or nil
+local function installSilentHook()
+    local existingState = env.__PIRUKISX_SILENT_HOOK
 
-    for _, player in ipairs(Players:GetPlayers()) do
-        if player ~= localPlayer then
-            updateEsp(player, camera, localRoot)
+    if existingState and existingState.installed then
+        existingState.config = config
+        existingState.getTarget = getSilentTarget
+        return true, "Hook já instalado."
+    end
+
+    if type(getrawmetatable) ~= "function"
+        or type(getnamecallmethod) ~= "function"
+        or type(setreadonly) ~= "function"
+    then
+        return false, "Solara não expôs getrawmetatable/getnamecallmethod/setreadonly."
+    end
+
+    local okMeta, metatable = pcall(getrawmetatable, game)
+    if not okMeta or type(metatable) ~= "table" then
+        return false, "Não consegui obter a metatable de Instance."
+    end
+
+    local originalNamecall = rawget(metatable, "__namecall")
+    if type(originalNamecall) ~= "function" then
+        return false, "A metatable não tem __namecall válido."
+    end
+
+    local state = {
+        installed = false,
+        config = config,
+        getTarget = getSilentTarget,
+        original = originalNamecall,
+    }
+
+    local unlocked, unlockError = pcall(setreadonly, metatable, false)
+    if not unlocked then
+        return false, "Não consegui liberar a metatable: " .. tostring(unlockError)
+    end
+
+    local installed, installError = pcall(function()
+        metatable.__namecall = function(self, ...)
+            local method = getnamecallmethod()
+            local isCameraRay = self == workspace.CurrentCamera
+                and (method == "ViewportPointToRay" or method == "ScreenPointToRay")
+
+            local calledByExecutor = false
+            if type(checkcaller) == "function" then
+                pcall(function()
+                    calledByExecutor = checkcaller()
+                end)
+            end
+
+            if not isCameraRay
+                or calledByExecutor
+                or not state.config
+                or not state.config.SilentEnabled
+            then
+                return state.original(self, ...)
+            end
+
+            local originalRay = state.original(self, ...)
+            if typeof(originalRay) ~= "Ray" then
+                return originalRay
+            end
+
+            local target
+            local targetOk = pcall(function()
+                target = state.getTarget()
+            end)
+
+            if not targetOk or not target or not target.Parent then
+                return originalRay
+            end
+
+            local origin = originalRay.Origin
+            local aimPosition = target.Position
+
+            if state.config.SilentPrediction > 0 then
+                aimPosition += target.AssemblyLinearVelocity * state.config.SilentPrediction
+            end
+
+            local direction = aimPosition - origin
+            if direction.Magnitude <= 0.001 then
+                return originalRay
+            end
+
+            -- Mantém o comprimento do Ray original; o jogo continua aplicando
+            -- o alcance da arma no ponto em que consome esse Ray.
+            return Ray.new(
+                origin,
+                direction.Unit * originalRay.Direction.Magnitude
+            )
         end
+    end)
+
+    pcall(setreadonly, metatable, true)
+
+    if not installed then
+        return false, "Falha ao instalar __namecall: " .. tostring(installError)
     end
 
-    if not config.AimEnabled or not aimHeld or not localRoot or not isFocused() then
+    state.installed = true
+    env.__PIRUKISX_SILENT_HOOK = state
+    return true, "Hook instalado."
+end
+
+local function isFocused()
+    if type(isrbxactive) ~= "function" then
+        return true
+    end
+
+    local ok, active = pcall(isrbxactive)
+    return ok and active == true
+end
+
+local function updateAim(camera)
+    if not config.AimEnabled or not aimHeld or not isFocused() then
         return
     end
 
-    local part = acquireAimTarget(camera, localRoot, center)
+    local center = camera.ViewportSize * 0.5
+    local part = acquireTarget({
+        UseFOV = true,
+        FOV = config.AimFov,
+        MaxDistance = config.AimMaxDistance,
+        TeamCheck = config.AimTeamCheck,
+        WallCheck = config.AimVisibleCheck,
+        Part = config.AimPart,
+    }, camera, center)
+
     if not part then
         return
     end
 
     local projected = camera:WorldToViewportPoint(part.Position)
-    local delta = Vector2.new(projected.X, projected.Y) - center
+    if projected.Z <= 0 then
+        return
+    end
 
-    -- 0 = instantâneo; 100 = suavização máxima, ainda com movimento contínuo.
+    local delta = Vector2.new(projected.X, projected.Y) - center
     local smooth = math.clamp(config.AimSmooth, 0, 100) / 100
     local amount = 0.005 + ((1 - smooth) ^ 2) * 0.995
-
-    local moveX = roundPixel(delta.X * amount)
-    local moveY = roundPixel(delta.Y * amount)
+    local moveX = math.floor(delta.X * amount + (delta.X >= 0 and 0.5 or -0.5))
+    local moveY = math.floor(delta.Y * amount + (delta.Y >= 0 and 0.5 or -0.5))
 
     if moveX ~= 0 or moveY ~= 0 then
         pcall(function()
@@ -586,11 +741,82 @@ local function updateFrame()
     end
 end
 
-connect(RunService.RenderStepped, updateFrame)
+local function updateFrame()
+    local camera = workspace.CurrentCamera
+    if not camera then
+        fovCircle.Visible = false
+        for _, objects in pairs(espObjects) do
+            hideObjects(objects)
+        end
+        return
+    end
+
+    local center = camera.ViewportSize * 0.5
+    fovCircle.Position = center
+    fovCircle.Radius = config.AimFov
+    fovCircle.Visible = config.AimEnabled and config.AimShowFov
+
+    local localCharacter = LocalPlayer.Character
+    local localHumanoid = getAliveHumanoid(localCharacter)
+    local localRoot = localHumanoid and getRoot(localCharacter) or nil
+    local activePlayers = {}
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            activePlayers[player] = true
+
+            local ok, err = pcall(updateEsp, player, camera, localRoot)
+            if not ok then
+                hideObjects(espObjects[player])
+
+                if not espErrors[player] then
+                    warn("[PIRUKISX] ESP falhou para " .. player.Name .. ": " .. tostring(err))
+                    espErrors[player] = true
+                end
+            else
+                espErrors[player] = nil
+            end
+        end
+    end
+
+    for player, objects in pairs(espObjects) do
+        if player.Parent ~= Players then
+            destroyObjects(objects)
+            espObjects[player] = nil
+            espErrors[player] = nil
+        elseif not activePlayers[player] then
+            hideObjects(objects)
+        end
+    end
+
+    updateAim(camera)
+end
+
+local function safeUpdateFrame()
+    local ok, err = pcall(updateFrame)
+
+    if not ok then
+        fovCircle.Visible = false
+
+        for _, objects in pairs(espObjects) do
+            hideObjects(objects)
+        end
+
+        if not frameErrorReported then
+            warn("[PIRUKISX] Loop do ESP interrompido: " .. tostring(err))
+            frameErrorReported = true
+        end
+    else
+        frameErrorReported = false
+    end
+end
+
+connect(RunService.RenderStepped, safeUpdateFrame)
 
 connect(Players.PlayerRemoving, function(player)
     destroyObjects(espObjects[player])
     espObjects[player] = nil
+    espErrors[player] = nil
 end)
 
 local function makeInstance(className, properties, parent)
@@ -634,7 +860,7 @@ local function makeButton(parent, text)
         BackgroundColor3 = ROW,
         Text = text,
         TextColor3 = TEXT,
-        TextSize = 13,
+        TextSize = 12,
         Font = Enum.Font.GothamMedium,
     }, parent)
     addCorner(button, 7)
@@ -648,22 +874,22 @@ if type(gethui) == "function" then
         guiParent = result
     end
 end
-guiParent = guiParent or localPlayer:WaitForChild("PlayerGui")
+guiParent = guiParent or LocalPlayer:WaitForChild("PlayerGui")
 
 local gui = makeInstance("ScreenGui", {
-    Name = "RedlinePanel",
+    Name = "PIRUKISX_urban_reload_v1",
     ResetOnSpawn = false,
     IgnoreGuiInset = true,
     DisplayOrder = 9999,
     ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 }, guiParent)
-env.__REDLINE_GUI = gui
+env.__PIRUKISX_GUI = gui
 
 local panel = makeInstance("Frame", {
-    Name = "Panel",
+    Name = "MainPanel",
     AnchorPoint = Vector2.new(0.5, 0.5),
     Position = UDim2.new(0.5, 0, 0.5, 0),
-    Size = UDim2.fromOffset(440, 510),
+    Size = UDim2.fromOffset(460, 520),
     BackgroundColor3 = PANEL,
     BorderSizePixel = 0,
 }, gui)
@@ -672,7 +898,7 @@ addStroke(panel, DARK_RED, 1.5, 0.05)
 
 local topbar = makeInstance("Frame", {
     Name = "Topbar",
-    Size = UDim2.new(1, 0, 0, 52),
+    Size = UDim2.new(1, 0, 0, 54),
     BackgroundColor3 = Color3.fromRGB(20, 20, 24),
     BorderSizePixel = 0,
 }, panel)
@@ -692,23 +918,19 @@ makeInstance("Frame", {
     BorderSizePixel = 0,
 }, topbar)
 
-local title = makeLabel(topbar, "REDLINE", 18, TEXT, Enum.Font.GothamBold)
-title.Position = UDim2.fromOffset(16, 5)
-title.Size = UDim2.new(1, -120, 0, 24)
-
-local subtitle = makeLabel(topbar, "ROBLOX  /  SOLARA V3", 10, MUTED, Enum.Font.GothamMedium)
-subtitle.Position = UDim2.fromOffset(17, 29)
-subtitle.Size = UDim2.new(1, -130, 0, 15)
+local title = makeLabel(topbar, "PIRUKISX urban_reload v1", 16, TEXT, Enum.Font.GothamBold)
+title.Position = UDim2.fromOffset(16, 0)
+title.Size = UDim2.new(1, -115, 1, 0)
 
 local closeButton = makeButton(topbar, "×")
 closeButton.Size = UDim2.fromOffset(30, 28)
-closeButton.Position = UDim2.new(1, -42, 0, 12)
-closeButton.TextSize = 20
+closeButton.Position = UDim2.new(1, -42, 0, 13)
+closeButton.TextSize = 19
 closeButton.BackgroundColor3 = Color3.fromRGB(55, 23, 29)
 
 local minimizeButton = makeButton(topbar, "−")
 minimizeButton.Size = UDim2.fromOffset(30, 28)
-minimizeButton.Position = UDim2.new(1, -78, 0, 12)
+minimizeButton.Position = UDim2.new(1, -78, 0, 13)
 minimizeButton.TextSize = 18
 minimizeButton.BackgroundColor3 = Color3.fromRGB(55, 23, 29)
 
@@ -727,7 +949,7 @@ if type(getcustomasset) == "function" then
 end
 
 local restoreButton = makeInstance("ImageButton", {
-    Name = "RedlineRestore",
+    Name = "PIRUKISXRestore",
     Position = UDim2.new(0, 16, 0, 120),
     Size = UDim2.fromOffset(76, 76),
     BackgroundColor3 = PANEL,
@@ -741,14 +963,14 @@ local restoreButton = makeInstance("ImageButton", {
 addCorner(restoreButton, 14)
 addStroke(restoreButton, RED, 2)
 
-local fallbackLabel = makeLabel(restoreButton, "P", 24, TEXT, Enum.Font.GothamBold)
-fallbackLabel.Size = UDim2.fromScale(1, 1)
-fallbackLabel.TextXAlignment = Enum.TextXAlignment.Center
-fallbackLabel.Visible = iconAsset == nil
-fallbackLabel.ZIndex = 101
+local fallbackIcon = makeLabel(restoreButton, "P", 24, TEXT, Enum.Font.GothamBold)
+fallbackIcon.Size = UDim2.fromScale(1, 1)
+fallbackIcon.TextXAlignment = Enum.TextXAlignment.Center
+fallbackIcon.ZIndex = 101
+fallbackIcon.Visible = iconAsset == nil
 
 if not iconAsset then
-    warn("[Redline] Imagem não encontrada. Coloque pitoco.png na pasta workspace do Solara.")
+    warn("[PIRUKISX] pitoco.png não encontrado. Coloque-o no workspace do Solara.")
 end
 
 local function setMinimized(minimized)
@@ -770,7 +992,7 @@ connect(restoreButton.Activated, function()
 end)
 
 local tabbar = makeInstance("Frame", {
-    Position = UDim2.fromOffset(12, 62),
+    Position = UDim2.fromOffset(12, 64),
     Size = UDim2.new(1, -24, 0, 36),
     BackgroundTransparency = 1,
 }, panel)
@@ -782,15 +1004,15 @@ makeInstance("UIListLayout", {
 }, tabbar)
 
 local pageHolder = makeInstance("Frame", {
-    Position = UDim2.fromOffset(12, 106),
-    Size = UDim2.new(1, -24, 1, -118),
+    Position = UDim2.fromOffset(12, 108),
+    Size = UDim2.new(1, -24, 1, -120),
     BackgroundTransparency = 1,
     ClipsDescendants = true,
 }, panel)
 
 local pages = {}
 local tabs = {}
-local activeTab = "VISUALS"
+local activeTabButtons = {}
 
 local function makePage(name)
     local page = makeInstance("ScrollingFrame", {
@@ -860,7 +1082,21 @@ local function addToggle(parent, labelText, key, description)
     refresh()
 
     connect(button.Activated, function()
-        config[key] = not config[key]
+        local oldValue = config[key]
+        config[key] = not oldValue
+
+        if key == "SilentEnabled" and config[key] then
+            local ok, message = installSilentHook()
+            if not ok then
+                config[key] = false
+                silentStatus.Text = message
+                silentStatus.TextColor3 = RED
+            else
+                silentStatus.Text = message
+                silentStatus.TextColor3 = GREEN
+            end
+        end
+
         refresh()
     end)
 
@@ -979,51 +1215,43 @@ local function addChoice(parent, labelText, key, choices)
     return row
 end
 
-local function addInfoRow(parent, titleText, detailText)
-    local row = makeInstance("Frame", {
-        Size = UDim2.new(1, -4, 0, 54),
-        BackgroundColor3 = ROW,
-        BorderSizePixel = 0,
-    }, parent)
-    addCorner(row, 8)
-
-    local titleLabel = makeLabel(row, titleText, 13, TEXT, Enum.Font.GothamBold)
-    titleLabel.Position = UDim2.fromOffset(12, 6)
-    titleLabel.Size = UDim2.new(1, -20, 0, 18)
-
-    local detail = makeLabel(row, detailText, 11, MUTED, Enum.Font.Gotham)
-    detail.Position = UDim2.fromOffset(12, 29)
-    detail.Size = UDim2.new(1, -20, 0, 16)
-end
-
-local visualPage = makePage("VISUALS")
-addSection(visualPage, "ESP  /  VISUALS")
-addToggle(visualPage, "ESP ativado", "EspEnabled", "Desliga ou liga todos os marcadores.")
-addToggle(visualPage, "Caixas", "EspBoxes")
-addToggle(visualPage, "Esqueleto", "EspSkeleton", "Desenha braços, tronco, pernas e cabeça.")
-addToggle(visualPage, "Nome do jogador", "EspNames")
-addToggle(visualPage, "Barra de vida", "EspHealth")
-addToggle(visualPage, "Distância", "EspDistance")
-addToggle(visualPage, "Ignorar aliados", "EspTeamCheck")
-addSlider(visualPage, "Distância máxima do ESP", "EspMaxDistance", 100, 3000, 50, " studs")
+local espPage = makePage("ESP")
+addSection(espPage, "ESP  /  VISUALS")
+addToggle(espPage, "ESP ativado", "EspEnabled")
+addToggle(espPage, "Caixas", "EspBoxes")
+addToggle(espPage, "Esqueleto", "EspSkeleton", "Linhas nos membros e círculo na cabeça.")
+addToggle(espPage, "Nome do jogador", "EspNames")
+addToggle(espPage, "Barra de vida", "EspHealth")
+addToggle(espPage, "Distância", "EspDistance")
+addToggle(espPage, "Ignorar aliados", "EspTeamCheck")
+addSlider(espPage, "Distância máxima", "EspMaxDistance", 100, 3000, 50, " studs")
 
 local aimPage = makePage("AIM")
 addSection(aimPage, "AIM  /  CONTROLE")
-addToggle(aimPage, "Aim ativado", "AimEnabled", "Segure o botão direito para acompanhar o alvo.")
+addToggle(aimPage, "Aim visível", "AimEnabled", "Segure o botão direito para acompanhar.")
 addToggle(aimPage, "Círculo de FOV", "AimShowFov")
 addToggle(aimPage, "Ignorar aliados", "AimTeamCheck")
-addToggle(aimPage, "Checagem de visibilidade", "AimVisibleCheck", "Evita escolher alvos atrás de obstáculos.")
-addChoice(aimPage, "Parte do alvo", "AimPart", { "Head", "HumanoidRootPart" })
+addToggle(aimPage, "Checagem de visibilidade", "AimVisibleCheck")
+addChoice(aimPage, "Parte do alvo", "AimPart", { "Head", "HumanoidRootPart", "UpperTorso" })
 addSlider(aimPage, "FOV", "AimFov", 30, 400, 5, " px")
 addSlider(aimPage, "Suavização (0 = instantânea)", "AimSmooth", 0, 100, 1, "%")
-addSlider(aimPage, "Distância máxima do aim", "AimMaxDistance", 100, 3000, 50, " studs")
+addSlider(aimPage, "Distância máxima", "AimMaxDistance", 100, 3000, 50, " studs")
 
-local infoPage = makePage("INFO")
-addSection(infoPage, "REDLINE  /  ATALHOS")
-addInfoRow(infoPage, "F4  —  Painel", "Minimiza ou restaura a janela.")
-addInfoRow(infoPage, "F5  —  ESP", "Alterna os desenhos de ESP.")
-addInfoRow(infoPage, "F6  —  Aim", "Alterna o aim; segure o botão direito.")
-addInfoRow(infoPage, "Configs", "Salve, exporte ou importe na aba CONFIG.")
+local silentPage = makePage("SILENT")
+addSection(silentPage, "SILENT AIM  /  CONFIGURAÇÕES")
+addToggle(silentPage, "Silent aim ativado", "SilentEnabled", "Redireciona os Camera Rays interceptados.")
+addToggle(silentPage, "Usar FOV", "SilentUseFOV")
+addToggle(silentPage, "Ignorar aliados", "SilentTeamCheck")
+addToggle(silentPage, "Checagem de parede", "SilentWallCheck")
+addChoice(silentPage, "Parte do alvo", "SilentPart", { "Head", "HumanoidRootPart", "UpperTorso" })
+addSlider(silentPage, "FOV do silent aim", "SilentFOV", 10, 500, 5, " px")
+addSlider(silentPage, "Chance de acerto", "SilentHitChance", 1, 100, 1, "%")
+addSlider(silentPage, "Distância máxima", "SilentMaxDistance", 50, 1500, 25, " studs")
+addSlider(silentPage, "Predição", "SilentPrediction", 0, 1, 0.01, " s")
+
+local silentStatus = makeLabel(silentPage, "Hook: ainda não instalado", 11, MUTED, Enum.Font.Gotham)
+silentStatus.Size = UDim2.new(1, -4, 0, 32)
+silentStatus.TextWrapped = true
 
 local configPage = makePage("CONFIG")
 addSection(configPage, "CONFIG  /  JSON")
@@ -1087,11 +1315,16 @@ local numericRanges = {
     AimFov = { 30, 400 },
     AimSmooth = { 0, 100 },
     AimMaxDistance = { 100, 3000 },
+    SilentMaxDistance = { 50, 1500 },
+    SilentHitChance = { 1, 100 },
+    SilentFOV = { 10, 500 },
+    SilentPrediction = { 0, 1 },
 }
 
-local validAimParts = {
+local validPartNames = {
     Head = true,
     HumanoidRootPart = true,
+    UpperTorso = true,
 }
 
 local function ensureFolder(path)
@@ -1104,8 +1337,8 @@ local function ensureFolder(path)
         return true
     end
 
-    local made, err = pcall(makefolder, path)
-    if not made then
+    local created, err = pcall(makefolder, path)
+    if not created then
         return false, tostring(err)
     end
 
@@ -1121,13 +1354,13 @@ local function normalizeConfigName()
     end
 
     if #name > 40 or not name:match("^[%w_-]+$") then
-        return nil, "Use somente letras, números, _ ou - no nome."
+        return nil, "Use letras, números, _ ou - no nome."
     end
 
     return name
 end
 
-local function configPayload()
+local function payload()
     return {
         version = 1,
         settings = table.clone(config),
@@ -1136,13 +1369,13 @@ end
 
 local function writeConfig(path)
     if type(writefile) ~= "function" then
-        return false, "API writefile indisponível no executor."
+        return false, "API writefile indisponível."
     end
 
-    local ok, json = pcall(function()
-        return HttpService:JSONEncode(configPayload())
+    local encoded, json = pcall(function()
+        return HttpService:JSONEncode(payload())
     end)
-    if not ok then
+    if not encoded then
         return false, "Falha ao gerar JSON: " .. tostring(json)
     end
 
@@ -1154,9 +1387,9 @@ local function writeConfig(path)
     return true
 end
 
-local function validateImportedSettings(decoded)
+local function validateConfig(decoded)
     if type(decoded) ~= "table" then
-        return nil, "O JSON não contém um objeto de configuração."
+        return nil, "O JSON não contém uma tabela."
     end
 
     local source = type(decoded.settings) == "table" and decoded.settings or decoded
@@ -1178,9 +1411,9 @@ local function validateImportedSettings(decoded)
                 return nil, "Valor fora do limite no campo " .. key .. "."
             end
             validated[key] = value
-        elseif key == "AimPart" then
-            if not validAimParts[value] then
-                return nil, "Parte de aim inválida."
+        elseif key == "AimPart" or key == "SilentPart" then
+            if not validPartNames[value] then
+                return nil, "Parte inválida no campo " .. key .. "."
             end
             validated[key] = value
         else
@@ -1215,7 +1448,7 @@ local function saveConfig()
     local path = CONFIG_FOLDER .. "/" .. name .. ".json"
     local ok, err = writeConfig(path)
     configStatus.Text = ok and ("Salvo: " .. path) or err
-    configStatus.TextColor3 = ok and Color3.fromRGB(110, 220, 145) or RED
+    configStatus.TextColor3 = ok and GREEN or RED
 end
 
 local function exportConfig()
@@ -1226,9 +1459,9 @@ local function exportConfig()
         return
     end
 
-    local folderOk, folderError = ensureFolder(CONFIG_FOLDER)
-    if not folderOk then
-        configStatus.Text = folderError
+    local baseOk, baseError = ensureFolder(CONFIG_FOLDER)
+    if not baseOk then
+        configStatus.Text = baseError
         configStatus.TextColor3 = RED
         return
     end
@@ -1243,7 +1476,7 @@ local function exportConfig()
     local path = EXPORT_FOLDER .. "/" .. name .. "-export.json"
     local ok, err = writeConfig(path)
     configStatus.Text = ok and ("Exportado: " .. path) or err
-    configStatus.TextColor3 = ok and Color3.fromRGB(110, 220, 145) or RED
+    configStatus.TextColor3 = ok and GREEN or RED
 end
 
 local function importConfig()
@@ -1255,18 +1488,18 @@ local function importConfig()
     end
 
     if type(isfile) ~= "function" or type(readfile) ~= "function" then
-        configStatus.Text = "API de leitura de arquivos indisponível."
+        configStatus.Text = "API de leitura indisponível."
         configStatus.TextColor3 = RED
         return
     end
 
-    local candidates = {
+    local paths = {
         CONFIG_FOLDER .. "/" .. name .. ".json",
         EXPORT_FOLDER .. "/" .. name .. "-export.json",
     }
 
     local path
-    for _, candidate in ipairs(candidates) do
+    for _, candidate in ipairs(paths) do
         local ok, exists = pcall(isfile, candidate)
         if ok and exists then
             path = candidate
@@ -1275,7 +1508,7 @@ local function importConfig()
     end
 
     if not path then
-        configStatus.Text = "Config não encontrada. Tente salvar ou exportar primeiro."
+        configStatus.Text = "Config não encontrada."
         configStatus.TextColor3 = RED
         return
     end
@@ -1296,7 +1529,7 @@ local function importConfig()
         return
     end
 
-    local validated, validationError = validateImportedSettings(decoded)
+    local validated, validationError = validateConfig(decoded)
     if not validated then
         configStatus.Text = validationError
         configStatus.TextColor3 = RED
@@ -1308,8 +1541,19 @@ local function importConfig()
     end
 
     refreshConfigUI()
+
+    if config.SilentEnabled then
+        local ok, message = installSilentHook()
+        silentStatus.Text = message
+        silentStatus.TextColor3 = ok and GREEN or RED
+        if not ok then
+            config.SilentEnabled = false
+            refreshConfigUI()
+        end
+    end
+
     configStatus.Text = "Importado: " .. path
-    configStatus.TextColor3 = Color3.fromRGB(110, 220, 145)
+    configStatus.TextColor3 = GREEN
 end
 
 connect(saveButton.Activated, saveConfig)
@@ -1317,6 +1561,8 @@ connect(exportButton.Activated, exportConfig)
 connect(importButton.Activated, importConfig)
 
 local function selectTab(name)
+    activeTab = name
+
     for pageName, page in pairs(pages) do
         page.Visible = pageName == name
     end
@@ -1328,7 +1574,7 @@ local function selectTab(name)
     end
 end
 
-for index, name in ipairs({ "VISUALS", "AIM", "INFO", "CONFIG" }) do
+for index, name in ipairs({ "ESP", "AIM", "SILENT", "CONFIG" }) do
     local button = makeButton(tabbar, name)
     button.LayoutOrder = index
     button.Size = UDim2.new(1 / 4, -6, 1, 0)
@@ -1337,7 +1583,6 @@ for index, name in ipairs({ "VISUALS", "AIM", "INFO", "CONFIG" }) do
     tabs[name] = button
 
     connect(button.Activated, function()
-        activeTab = name
         selectTab(name)
     end)
 end
