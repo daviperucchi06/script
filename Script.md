@@ -1,11 +1,12 @@
 -- Redline — ESP e aim configuráveis para Solara V3
 -- Botão direito: segurar para mirar
 -- F4: minimizar/restaurar | F5: alternar ESP | F6: alternar aim
--- A imagem pitoco.png é carregada por getcustomasset.
+-- Configs: aba CONFIG; arquivos ficam em RedlineConfigs no workspace do Solara.
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
 
 local localPlayer = Players.LocalPlayer
 
@@ -14,9 +15,10 @@ if type(env.__REDLINE_CLEANUP) == "function" then
     pcall(env.__REDLINE_CLEANUP)
 end
 
-local config = {
+local defaultConfig = {
     EspEnabled = true,
     EspBoxes = true,
+    EspSkeleton = true,
     EspNames = true,
     EspHealth = true,
     EspDistance = true,
@@ -33,12 +35,14 @@ local config = {
     AimMaxDistance = 1500,
 }
 
+local config = table.clone(defaultConfig)
 local running = true
 local aimHeld = false
 local uiVisible = true
 local connections = {}
 local drawings = {}
 local espObjects = {}
+local configRefreshers = {}
 
 local RED = Color3.fromRGB(235, 42, 55)
 local DARK_RED = Color3.fromRGB(105, 18, 27)
@@ -47,10 +51,59 @@ local ROW = Color3.fromRGB(29, 30, 36)
 local TEXT = Color3.fromRGB(240, 240, 244)
 local MUTED = Color3.fromRGB(155, 158, 168)
 
+local R15_BONES = {
+    { "Head", "UpperTorso" },
+    { "UpperTorso", "LowerTorso" },
+
+    { "UpperTorso", "LeftUpperArm" },
+    { "LeftUpperArm", "LeftLowerArm" },
+    { "LeftLowerArm", "LeftHand" },
+
+    { "UpperTorso", "RightUpperArm" },
+    { "RightUpperArm", "RightLowerArm" },
+    { "RightLowerArm", "RightHand" },
+
+    { "LowerTorso", "LeftUpperLeg" },
+    { "LeftUpperLeg", "LeftLowerLeg" },
+    { "LeftLowerLeg", "LeftFoot" },
+
+    { "LowerTorso", "RightUpperLeg" },
+    { "RightUpperLeg", "RightLowerLeg" },
+    { "RightLowerLeg", "RightFoot" },
+}
+
+local R6_BONES = {
+    { "Head", "Torso" },
+    { "Torso", "Left Arm" },
+    { "Torso", "Right Arm" },
+    { "Torso", "Left Leg" },
+    { "Torso", "Right Leg" },
+}
+
 local function connect(signal, callback)
     local connection = signal:Connect(callback)
     table.insert(connections, connection)
     return connection
+end
+
+local function visitDrawings(value, callback)
+    if type(value) == "table" then
+        for _, child in pairs(value) do
+            visitDrawings(child, callback)
+        end
+    else
+        pcall(callback, value)
+    end
+end
+
+local function hideObjects(objects)
+    if not objects then
+        return
+    end
+
+    visitDrawings(objects, function(drawing)
+        drawing.Visible = false
+    end)
 end
 
 local function removeDrawing(drawing)
@@ -61,26 +114,12 @@ local function removeDrawing(drawing)
     end
 end
 
-local function hideObjects(objects)
-    if not objects then
-        return
-    end
-
-    for _, drawing in pairs(objects) do
-        pcall(function()
-            drawing.Visible = false
-        end)
-    end
-end
-
 local function destroyObjects(objects)
     if not objects then
         return
     end
 
-    for _, drawing in pairs(objects) do
-        removeDrawing(drawing)
-    end
+    visitDrawings(objects, removeDrawing)
 end
 
 local function cleanup()
@@ -182,6 +221,8 @@ local function ensureEspObjects(player)
         distance = makeDrawing("Text"),
         healthBack = makeDrawing("Square"),
         healthFill = makeDrawing("Square"),
+        headCircle = makeDrawing("Circle"),
+        skeletonLines = {},
     }
 
     objects.boxOutline.Color = Color3.fromRGB(0, 0, 0)
@@ -207,6 +248,17 @@ local function ensureEspObjects(player)
     objects.healthBack.Color = Color3.fromRGB(0, 0, 0)
     objects.healthBack.Filled = true
     objects.healthFill.Filled = true
+
+    objects.headCircle.Color = RED
+    objects.headCircle.Thickness = 1.5
+    objects.headCircle.Filled = false
+
+    for index = 1, #R15_BONES do
+        local line = makeDrawing("Line")
+        line.Color = RED
+        line.Thickness = 1.5
+        objects.skeletonLines[index] = line
+    end
 
     espObjects[player] = objects
     return objects
@@ -236,11 +288,10 @@ local function projectCharacterBounds(camera, character)
                 local worldCorner = boxCFrame:PointToWorldSpace(localCorner)
                 local projected = camera:WorldToViewportPoint(worldCorner)
 
-                if projected.Z <= 0.05 then
-                    return nil
-                end
-
-                if projected.X ~= projected.X or projected.Y ~= projected.Y then
+                if projected.Z <= 0.05
+                    or projected.X ~= projected.X
+                    or projected.Y ~= projected.Y
+                then
                     return nil
                 end
 
@@ -266,6 +317,63 @@ local function projectCharacterBounds(camera, character)
     return minX, minY, maxX, maxY
 end
 
+local function updateSkeleton(objects, camera, character, humanoid)
+    local bones = humanoid.RigType == Enum.HumanoidRigType.R15 and R15_BONES or R6_BONES
+    local lineIndex = 0
+
+    for _, bone in ipairs(bones) do
+        lineIndex += 1
+        local line = objects.skeletonLines[lineIndex]
+        local firstPart = character:FindFirstChild(bone[1])
+        local secondPart = character:FindFirstChild(bone[2])
+
+        if firstPart and secondPart
+            and firstPart:IsA("BasePart")
+            and secondPart:IsA("BasePart")
+        then
+            local first = camera:WorldToViewportPoint(firstPart.Position)
+            local second = camera:WorldToViewportPoint(secondPart.Position)
+
+            if first.Z > 0 and second.Z > 0 then
+                line.From = Vector2.new(first.X, first.Y)
+                line.To = Vector2.new(second.X, second.Y)
+                line.Visible = true
+            else
+                line.Visible = false
+            end
+        else
+            line.Visible = false
+        end
+    end
+
+    for index = lineIndex + 1, #objects.skeletonLines do
+        objects.skeletonLines[index].Visible = false
+    end
+
+    local head = character:FindFirstChild("Head")
+    if head and head:IsA("BasePart") then
+        local center = camera:WorldToViewportPoint(head.Position)
+        local edge = camera:WorldToViewportPoint(
+            head.Position + camera.CFrame.RightVector * (head.Size.X * 0.5)
+        )
+
+        if center.Z > 0 and edge.Z > 0 then
+            local radius = math.clamp(
+                (Vector2.new(center.X, center.Y) - Vector2.new(edge.X, edge.Y)).Magnitude,
+                2,
+                50
+            )
+            objects.headCircle.Position = Vector2.new(center.X, center.Y)
+            objects.headCircle.Radius = radius
+            objects.headCircle.Visible = true
+        else
+            objects.headCircle.Visible = false
+        end
+    else
+        objects.headCircle.Visible = false
+    end
+end
+
 local function updateEsp(player, camera, localRoot)
     local objects = ensureEspObjects(player)
     local character = player.Character
@@ -287,6 +395,13 @@ local function updateEsp(player, camera, localRoot)
     if distance > config.EspMaxDistance then
         hideObjects(objects)
         return
+    end
+
+    if config.EspSkeleton then
+        updateSkeleton(objects, camera, character, humanoid)
+    else
+        hideObjects(objects.skeletonLines)
+        objects.headCircle.Visible = false
     end
 
     local minX, minY, maxX, maxY = projectCharacterBounds(camera, character)
@@ -384,6 +499,7 @@ local function acquireAimTarget(camera, localRoot, center)
 
             if humanoid and root and part then
                 local worldDistance = (root.Position - localRoot.Position).Magnitude
+
                 if worldDistance <= config.AimMaxDistance then
                     local projected = camera:WorldToViewportPoint(part.Position)
 
@@ -428,8 +544,7 @@ local function updateFrame()
         return
     end
 
-    -- Drawing e WorldToViewportPoint usam coordenadas a partir do viewport,
-    -- sem adicionar o recuo da barra superior do Roblox.
+    -- A projeção do ESP, do FOV e do alvo usa o mesmo espaço do Drawing.
     local center = camera.ViewportSize * 0.5
     fovCircle.Position = center
     fovCircle.Radius = config.AimFov
@@ -457,7 +572,7 @@ local function updateFrame()
     local projected = camera:WorldToViewportPoint(part.Position)
     local delta = Vector2.new(projected.X, projected.Y) - center
 
-    -- 0 = movimento instantâneo; 100 = movimento mínimo, mas contínuo.
+    -- 0 = instantâneo; 100 = suavização máxima, ainda com movimento contínuo.
     local smooth = math.clamp(config.AimSmooth, 0, 100) / 100
     local amount = 0.005 + ((1 - smooth) ^ 2) * 0.995
 
@@ -548,7 +663,7 @@ local panel = makeInstance("Frame", {
     Name = "Panel",
     AnchorPoint = Vector2.new(0.5, 0.5),
     Position = UDim2.new(0.5, 0, 0.5, 0),
-    Size = UDim2.fromOffset(440, 490),
+    Size = UDim2.fromOffset(440, 510),
     BackgroundColor3 = PANEL,
     BorderSizePixel = 0,
 }, gui)
@@ -676,7 +791,6 @@ local pageHolder = makeInstance("Frame", {
 local pages = {}
 local tabs = {}
 local activeTab = "VISUALS"
-local toggleRefreshers = {}
 
 local function makePage(name)
     local page = makeInstance("ScrollingFrame", {
@@ -742,7 +856,7 @@ local function addToggle(parent, labelText, key, description)
         button.TextColor3 = enabled and Color3.fromRGB(255, 225, 227) or MUTED
     end
 
-    toggleRefreshers[key] = refresh
+    configRefreshers[key] = refresh
     refresh()
 
     connect(button.Activated, function()
@@ -807,6 +921,7 @@ local function addSlider(parent, labelText, key, minimum, maximum, step, suffix)
         refresh()
     end
 
+    configRefreshers[key] = refresh
     refresh()
 
     connect(track.InputBegan, function(input)
@@ -852,7 +967,9 @@ local function addChoice(parent, labelText, key, choices)
         button.Text = tostring(config[key])
     end
 
+    configRefreshers[key] = refresh
     refresh()
+
     connect(button.Activated, function()
         local current = table.find(choices, config[key]) or 0
         config[key] = choices[current % #choices + 1]
@@ -883,6 +1000,7 @@ local visualPage = makePage("VISUALS")
 addSection(visualPage, "ESP  /  VISUALS")
 addToggle(visualPage, "ESP ativado", "EspEnabled", "Desliga ou liga todos os marcadores.")
 addToggle(visualPage, "Caixas", "EspBoxes")
+addToggle(visualPage, "Esqueleto", "EspSkeleton", "Desenha braços, tronco, pernas e cabeça.")
 addToggle(visualPage, "Nome do jogador", "EspNames")
 addToggle(visualPage, "Barra de vida", "EspHealth")
 addToggle(visualPage, "Distância", "EspDistance")
@@ -903,13 +1021,302 @@ addSlider(aimPage, "Distância máxima do aim", "AimMaxDistance", 100, 3000, 50,
 local infoPage = makePage("INFO")
 addSection(infoPage, "REDLINE  /  ATALHOS")
 addInfoRow(infoPage, "F4  —  Painel", "Minimiza ou restaura a janela.")
-addInfoRow(infoPage, "F5  —  ESP", "Alterna todos os desenhos de ESP.")
+addInfoRow(infoPage, "F5  —  ESP", "Alterna os desenhos de ESP.")
 addInfoRow(infoPage, "F6  —  Aim", "Alterna o aim; segure o botão direito.")
-addInfoRow(infoPage, "Solara V3", "Painel local, sem bibliotecas externas.")
+addInfoRow(infoPage, "Configs", "Salve, exporte ou importe na aba CONFIG.")
+
+local configPage = makePage("CONFIG")
+addSection(configPage, "CONFIG  /  JSON")
+
+local configNameLabel = makeLabel(configPage, "Nome do arquivo (sem extensão)", 12, TEXT, Enum.Font.GothamMedium)
+configNameLabel.Size = UDim2.new(1, -4, 0, 22)
+
+local configNameBox = makeInstance("TextBox", {
+    ClearTextOnFocus = false,
+    Text = "default",
+    PlaceholderText = "ex.: minha_config",
+    PlaceholderColor3 = MUTED,
+    TextColor3 = TEXT,
+    TextSize = 13,
+    Font = Enum.Font.Gotham,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    BackgroundColor3 = ROW,
+    BorderSizePixel = 0,
+    Size = UDim2.new(1, -4, 0, 38),
+}, configPage)
+addCorner(configNameBox, 8)
+
+makeInstance("UIPadding", {
+    PaddingLeft = UDim.new(0, 12),
+    PaddingRight = UDim.new(0, 12),
+}, configNameBox)
+
+local configActions = makeInstance("Frame", {
+    Size = UDim2.new(1, -4, 0, 38),
+    BackgroundTransparency = 1,
+}, configPage)
+
+makeInstance("UIListLayout", {
+    FillDirection = Enum.FillDirection.Horizontal,
+    Padding = UDim.new(0, 8),
+    SortOrder = Enum.SortOrder.LayoutOrder,
+}, configActions)
+
+local saveButton = makeButton(configActions, "Salvar")
+saveButton.LayoutOrder = 1
+saveButton.Size = UDim2.new(1 / 3, -6, 1, 0)
+saveButton.BackgroundColor3 = DARK_RED
+
+local exportButton = makeButton(configActions, "Exportar")
+exportButton.LayoutOrder = 2
+exportButton.Size = UDim2.new(1 / 3, -6, 1, 0)
+
+local importButton = makeButton(configActions, "Importar")
+importButton.LayoutOrder = 3
+importButton.Size = UDim2.new(1 / 3, -6, 1, 0)
+
+local configStatus = makeLabel(configPage, "Arquivos: RedlineConfigs/", 11, MUTED, Enum.Font.Gotham)
+configStatus.Size = UDim2.new(1, -4, 0, 36)
+configStatus.TextWrapped = true
+
+local CONFIG_FOLDER = "RedlineConfigs"
+local EXPORT_FOLDER = "RedlineConfigs/exports"
+
+local numericRanges = {
+    EspMaxDistance = { 100, 3000 },
+    AimFov = { 30, 400 },
+    AimSmooth = { 0, 100 },
+    AimMaxDistance = { 100, 3000 },
+}
+
+local validAimParts = {
+    Head = true,
+    HumanoidRootPart = true,
+}
+
+local function ensureFolder(path)
+    if type(isfolder) ~= "function" or type(makefolder) ~= "function" then
+        return false, "API de pastas indisponível."
+    end
+
+    local ok, exists = pcall(isfolder, path)
+    if ok and exists then
+        return true
+    end
+
+    local made, err = pcall(makefolder, path)
+    if not made then
+        return false, tostring(err)
+    end
+
+    return true
+end
+
+local function normalizeConfigName()
+    local name = configNameBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+    name = name:gsub("%.json$", "")
+
+    if name == "" then
+        return nil, "Digite um nome de arquivo."
+    end
+
+    if #name > 40 or not name:match("^[%w_-]+$") then
+        return nil, "Use somente letras, números, _ ou - no nome."
+    end
+
+    return name
+end
+
+local function configPayload()
+    return {
+        version = 1,
+        settings = table.clone(config),
+    }
+end
+
+local function writeConfig(path)
+    if type(writefile) ~= "function" then
+        return false, "API writefile indisponível no executor."
+    end
+
+    local ok, json = pcall(function()
+        return HttpService:JSONEncode(configPayload())
+    end)
+    if not ok then
+        return false, "Falha ao gerar JSON: " .. tostring(json)
+    end
+
+    local wrote, err = pcall(writefile, path, json)
+    if not wrote then
+        return false, "Falha ao gravar arquivo: " .. tostring(err)
+    end
+
+    return true
+end
+
+local function validateImportedSettings(decoded)
+    if type(decoded) ~= "table" then
+        return nil, "O JSON não contém um objeto de configuração."
+    end
+
+    local source = type(decoded.settings) == "table" and decoded.settings or decoded
+    local validated = {}
+
+    for key, defaultValue in pairs(defaultConfig) do
+        local value = source[key]
+
+        if value == nil then
+            validated[key] = config[key]
+        elseif type(value) ~= type(defaultValue) then
+            return nil, "Tipo inválido no campo " .. key .. "."
+        elseif type(value) == "number" then
+            local range = numericRanges[key]
+            if value ~= value or value == math.huge or value == -math.huge then
+                return nil, "Número inválido no campo " .. key .. "."
+            end
+            if range and (value < range[1] or value > range[2]) then
+                return nil, "Valor fora do limite no campo " .. key .. "."
+            end
+            validated[key] = value
+        elseif key == "AimPart" then
+            if not validAimParts[value] then
+                return nil, "Parte de aim inválida."
+            end
+            validated[key] = value
+        else
+            validated[key] = value
+        end
+    end
+
+    return validated
+end
+
+local function refreshConfigUI()
+    for _, refresh in pairs(configRefreshers) do
+        pcall(refresh)
+    end
+end
+
+local function saveConfig()
+    local name, nameError = normalizeConfigName()
+    if not name then
+        configStatus.Text = nameError
+        configStatus.TextColor3 = RED
+        return
+    end
+
+    local folderOk, folderError = ensureFolder(CONFIG_FOLDER)
+    if not folderOk then
+        configStatus.Text = folderError
+        configStatus.TextColor3 = RED
+        return
+    end
+
+    local path = CONFIG_FOLDER .. "/" .. name .. ".json"
+    local ok, err = writeConfig(path)
+    configStatus.Text = ok and ("Salvo: " .. path) or err
+    configStatus.TextColor3 = ok and Color3.fromRGB(110, 220, 145) or RED
+end
+
+local function exportConfig()
+    local name, nameError = normalizeConfigName()
+    if not name then
+        configStatus.Text = nameError
+        configStatus.TextColor3 = RED
+        return
+    end
+
+    local folderOk, folderError = ensureFolder(CONFIG_FOLDER)
+    if not folderOk then
+        configStatus.Text = folderError
+        configStatus.TextColor3 = RED
+        return
+    end
+
+    local exportOk, exportError = ensureFolder(EXPORT_FOLDER)
+    if not exportOk then
+        configStatus.Text = exportError
+        configStatus.TextColor3 = RED
+        return
+    end
+
+    local path = EXPORT_FOLDER .. "/" .. name .. "-export.json"
+    local ok, err = writeConfig(path)
+    configStatus.Text = ok and ("Exportado: " .. path) or err
+    configStatus.TextColor3 = ok and Color3.fromRGB(110, 220, 145) or RED
+end
+
+local function importConfig()
+    local name, nameError = normalizeConfigName()
+    if not name then
+        configStatus.Text = nameError
+        configStatus.TextColor3 = RED
+        return
+    end
+
+    if type(isfile) ~= "function" or type(readfile) ~= "function" then
+        configStatus.Text = "API de leitura de arquivos indisponível."
+        configStatus.TextColor3 = RED
+        return
+    end
+
+    local candidates = {
+        CONFIG_FOLDER .. "/" .. name .. ".json",
+        EXPORT_FOLDER .. "/" .. name .. "-export.json",
+    }
+
+    local path
+    for _, candidate in ipairs(candidates) do
+        local ok, exists = pcall(isfile, candidate)
+        if ok and exists then
+            path = candidate
+            break
+        end
+    end
+
+    if not path then
+        configStatus.Text = "Config não encontrada. Tente salvar ou exportar primeiro."
+        configStatus.TextColor3 = RED
+        return
+    end
+
+    local readOk, raw = pcall(readfile, path)
+    if not readOk or type(raw) ~= "string" then
+        configStatus.Text = "Falha ao ler: " .. path
+        configStatus.TextColor3 = RED
+        return
+    end
+
+    local decodeOk, decoded = pcall(function()
+        return HttpService:JSONDecode(raw)
+    end)
+    if not decodeOk then
+        configStatus.Text = "JSON inválido: " .. tostring(decoded)
+        configStatus.TextColor3 = RED
+        return
+    end
+
+    local validated, validationError = validateImportedSettings(decoded)
+    if not validated then
+        configStatus.Text = validationError
+        configStatus.TextColor3 = RED
+        return
+    end
+
+    for key, value in pairs(validated) do
+        config[key] = value
+    end
+
+    refreshConfigUI()
+    configStatus.Text = "Importado: " .. path
+    configStatus.TextColor3 = Color3.fromRGB(110, 220, 145)
+end
+
+connect(saveButton.Activated, saveConfig)
+connect(exportButton.Activated, exportConfig)
+connect(importButton.Activated, importConfig)
 
 local function selectTab(name)
-    activeTab = name
-
     for pageName, page in pairs(pages) do
         page.Visible = pageName == name
     end
@@ -921,15 +1328,16 @@ local function selectTab(name)
     end
 end
 
-for index, name in ipairs({ "VISUALS", "AIM", "INFO" }) do
+for index, name in ipairs({ "VISUALS", "AIM", "INFO", "CONFIG" }) do
     local button = makeButton(tabbar, name)
     button.LayoutOrder = index
-    button.Size = UDim2.new(1 / 3, -6, 1, 0)
-    button.TextSize = 11
+    button.Size = UDim2.new(1 / 4, -6, 1, 0)
+    button.TextSize = 10
     button.Font = Enum.Font.GothamBold
     tabs[name] = button
 
     connect(button.Activated, function()
+        activeTab = name
         selectTab(name)
     end)
 end
@@ -979,13 +1387,13 @@ connect(UserInputService.InputBegan, function(input, processed)
         setMinimized(uiVisible)
     elseif input.KeyCode == Enum.KeyCode.F5 then
         config.EspEnabled = not config.EspEnabled
-        if toggleRefreshers.EspEnabled then
-            toggleRefreshers.EspEnabled()
+        if configRefreshers.EspEnabled then
+            configRefreshers.EspEnabled()
         end
     elseif input.KeyCode == Enum.KeyCode.F6 then
         config.AimEnabled = not config.AimEnabled
-        if toggleRefreshers.AimEnabled then
-            toggleRefreshers.AimEnabled()
+        if configRefreshers.AimEnabled then
+            configRefreshers.AimEnabled()
         end
     end
 end)
