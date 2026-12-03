@@ -14,6 +14,7 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local HttpService = game:GetService("HttpService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local LocalPlayer = Players.LocalPlayer
 local env = (type(getgenv) == "function" and getgenv()) or _G
@@ -62,6 +63,7 @@ local defaultConfig = {
     SpinbotReverse = false,
     SpinbotJitter = false,
     SpinbotJitterAmount = 25,
+    NoRecoilEnabled = false,
 }
 
 local config = table.clone(defaultConfig)
@@ -80,6 +82,10 @@ local pages = {}
 local activeTab = "ESP"
 local refreshPreviewVisuals
 local stopSpinbot
+local noRecoilClientState
+local noRecoilStatus
+local noRecoilBound = false
+local noRecoilLoading = false
 local spinbotState = {
     character = nil,
     humanoid = nil,
@@ -191,6 +197,10 @@ local function cleanup()
     if stopSpinbot then
         stopSpinbot()
     end
+    pcall(function()
+        RunService:UnbindFromRenderStep("PIRUKISX_NoRecoil")
+    end)
+    noRecoilBound = false
 
     local hookState = env.__PIRUKISX_SILENT_HOOK
     if hookState then
@@ -225,6 +235,115 @@ local function cleanup()
 end
 
 env.__PIRUKISX_CLEANUP = cleanup
+
+local function applyNoRecoil()
+    if not config.NoRecoilEnabled or not noRecoilClientState then
+        return
+    end
+
+    pcall(function()
+        noRecoilClientState.RecoilPitch = 0
+        noRecoilClientState.RecoilYaw = 0
+    end)
+end
+
+local function setNoRecoilEnabled(enabled)
+    if not enabled then
+        if noRecoilBound then
+            pcall(function()
+                RunService:UnbindFromRenderStep("PIRUKISX_NoRecoil")
+            end)
+            noRecoilBound = false
+        end
+        if noRecoilStatus then
+            noRecoilStatus.Text = "No Recoil: OFF"
+            noRecoilStatus.TextColor3 = MUTED
+        end
+        return
+    end
+
+    if noRecoilBound and noRecoilClientState then
+        return
+    end
+    if noRecoilLoading then
+        return
+    end
+    noRecoilLoading = true
+
+    if noRecoilStatus then
+        noRecoilStatus.Text = "No Recoil: carregando ClientState..."
+        noRecoilStatus.TextColor3 = MUTED
+    end
+
+    task.spawn(function()
+        local ok, stateOrError = pcall(function()
+            local weapons = ReplicatedStorage:FindFirstChild("Weapons")
+                or ReplicatedStorage:WaitForChild("Weapons", 8)
+            if not weapons then
+                error("ReplicatedStorage.Weapons não encontrado.")
+            end
+
+            local clientStateModule = weapons:FindFirstChild("ClientState")
+                or weapons:WaitForChild("ClientState", 8)
+            if not clientStateModule or not clientStateModule:IsA("ModuleScript") then
+                error("Weapons.ClientState não encontrado ou não é ModuleScript.")
+            end
+
+            local state = require(clientStateModule)
+            if type(state) ~= "table" then
+                error("Weapons.ClientState não retornou uma tabela.")
+            end
+            return state
+        end)
+
+        if not running or not config.NoRecoilEnabled then
+            noRecoilLoading = false
+            return
+        end
+
+        if not ok then
+            noRecoilLoading = false
+            config.NoRecoilEnabled = false
+            if configRefreshers.NoRecoilEnabled then
+                configRefreshers.NoRecoilEnabled()
+            end
+            if noRecoilStatus then
+                noRecoilStatus.Text = "No Recoil indisponível: " .. tostring(stateOrError)
+                noRecoilStatus.TextColor3 = RED
+            end
+            return
+        end
+
+        noRecoilClientState = stateOrError
+        local bound, bindError = pcall(function()
+            RunService:BindToRenderStep(
+                "PIRUKISX_NoRecoil",
+                Enum.RenderPriority.Camera.Value - 1,
+                applyNoRecoil
+            )
+        end)
+
+        if not bound then
+            noRecoilLoading = false
+            config.NoRecoilEnabled = false
+            if configRefreshers.NoRecoilEnabled then
+                configRefreshers.NoRecoilEnabled()
+            end
+            if noRecoilStatus then
+                noRecoilStatus.Text = "Falha ao ativar No Recoil: " .. tostring(bindError)
+                noRecoilStatus.TextColor3 = RED
+            end
+            return
+        end
+
+        noRecoilBound = true
+        noRecoilLoading = false
+        if noRecoilStatus then
+            noRecoilStatus.Text = "No Recoil: ativo"
+            noRecoilStatus.TextColor3 = GREEN
+        end
+    end)
+end
 
 local function makeDrawing(kind)
     local drawing = Drawing.new(kind)
@@ -1601,7 +1720,7 @@ local function addSection(parent, text)
     return label
 end
 
-local function addToggle(parent, labelText, key, description)
+local function addToggle(parent, labelText, key, description, onChanged)
     local row = makeInstance("Frame", {
         Size = UDim2.new(1, -4, 0, description and 54 or 44),
         BackgroundColor3 = ROW,
@@ -1636,6 +1755,9 @@ local function addToggle(parent, labelText, key, description)
     connect(button.Activated, function()
         config[key] = not config[key]
         refresh()
+        if onChanged then
+            onChanged(config[key])
+        end
     end)
 
     return row
@@ -1805,6 +1927,11 @@ addSlider(miscPage, "Velocidade", "SpinbotSpeed", 60, 3600, 30, " °/s")
 addToggle(miscPage, "Sentido inverso", "SpinbotReverse", "Inverte a direção da rotação.")
 addToggle(miscPage, "Jitter de velocidade", "SpinbotJitter", "Varia a velocidade em intervalos curtos.")
 addSlider(miscPage, "Intensidade do jitter", "SpinbotJitterAmount", 0, 100, 1, "%")
+addSection(miscPage, "COMBATE")
+addToggle(miscPage, "No Recoil", "NoRecoilEnabled", "Remove o recuo vertical e horizontal.", setNoRecoilEnabled)
+noRecoilStatus = makeLabel(miscPage, "No Recoil: OFF", 10, MUTED, Enum.Font.Gotham)
+noRecoilStatus.Size = UDim2.new(1, -4, 0, 24)
+noRecoilStatus.TextWrapped = true
 
 local configPage = makePage("CONFIG")
 addSection(configPage, "CONFIG  /  JSON")
@@ -2108,6 +2235,7 @@ local function importConfig()
     end
 
     refreshConfigUI()
+    setNoRecoilEnabled(config.NoRecoilEnabled)
 
     configStatus.Text = "Importado: " .. path
     configStatus.TextColor3 = GREEN
