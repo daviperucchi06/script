@@ -18,11 +18,14 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Workspace = game:GetService("Workspace")
 
 local LocalPlayer = Players.LocalPlayer
-local remotes = ReplicatedStorage:FindFirstChild("Remotes")
-    or ReplicatedStorage:WaitForChild("Remotes", 8)
-local FireRemote = remotes
-    and (remotes:FindFirstChild("Fire") or remotes:WaitForChild("Fire", 8))
-    or nil
+local FireRemote
+
+local function resolveFireRemote()
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    return remotes and remotes:FindFirstChild("Fire") or nil
+end
+
+FireRemote = resolveFireRemote()
 local env = (type(getgenv) == "function" and getgenv()) or _G
 
 if type(env.__PIRUKISX_CLEANUP) == "function" then
@@ -61,7 +64,7 @@ local defaultConfig = {
     AimFovRainbowSpeed = 0.5,
     AimFovThickness = 1.5,
 
-    SilentEnabled = false,
+    SilentEnabled = true,
     SilentUseFov = true,
     SilentShowFov = true,
     SilentTeamCheck = true,
@@ -107,6 +110,9 @@ local stopSpinbot
 local noRecoilClientState
 local noRecoilStatus
 local silentAimStatus
+local aimStatus
+local aimTargetPart
+local aimInputErrorReported = false
 local noRecoilBound = false
 local noRecoilLoading = false
 local spinbotState = {
@@ -125,6 +131,20 @@ local ROW = Color3.fromRGB(24, 26, 32)
 local TEXT = Color3.fromRGB(230, 233, 240)
 local MUTED = Color3.fromRGB(116, 121, 134)
 local GREEN = Color3.fromRGB(87, 208, 155)
+
+local function setAimStatus(message, color)
+    if aimStatus and (aimStatus.Text ~= message or aimStatus.TextColor3 ~= color) then
+        aimStatus.Text = message
+        aimStatus.TextColor3 = color
+    end
+end
+
+local function setSilentStatus(message, color)
+    if silentAimStatus and (silentAimStatus.Text ~= message or silentAimStatus.TextColor3 ~= color) then
+        silentAimStatus.Text = message
+        silentAimStatus.TextColor3 = color
+    end
+end
 
 local R15_BONES = {
     { "Head", "UpperTorso" },
@@ -747,15 +767,17 @@ local function isVisible(targetPart, targetCharacter)
     return result == nil or result.Instance:IsDescendantOf(targetCharacter)
 end
 
-local function acquireTarget(settings, camera, center)
+local function acquireTarget(settings, camera, center, preferredPart)
     local localCharacter = LocalPlayer.Character
+    local localHumanoid = getAliveHumanoid(localCharacter)
     local localRoot = getRoot(localCharacter)
-    if not localRoot then
+    if not localHumanoid or not localRoot then
         return nil
     end
 
     local bestPart = nil
-    local bestScreenDistance = settings.UseFOV and settings.FOV or math.huge
+    local bestScreenDistance = math.huge
+    local preferredPartFound = false
 
     for _, player in ipairs(Players:GetPlayers()) do
         if player ~= LocalPlayer and not isSameTeam(player, settings.TeamCheck) then
@@ -764,27 +786,27 @@ local function acquireTarget(settings, camera, center)
             local root = getRoot(character)
             local part = getAimPart(character, settings.Part)
 
-            if humanoid and root and part then
+            if humanoid and root and part and part:IsA("BasePart") then
                 local worldDistance = (root.Position - localRoot.Position).Magnitude
-
                 if worldDistance <= settings.MaxDistance then
-                    local projected = camera:WorldToViewportPoint(part.Position)
-
-                    if projected.Z > 0 then
+                    local projected, onScreen = camera:WorldToViewportPoint(part.Position)
+                    if onScreen and projected.Z > 0 then
                         local screenDistance = (
                             Vector2.new(projected.X, projected.Y) - center
                         ).Magnitude
-
                         local withinFov = not settings.UseFOV
                             or screenDistance <= settings.FOV
 
-                        if withinFov and screenDistance < bestScreenDistance then
+                        if withinFov then
                             local visible = not settings.WallCheck
                                 or isVisible(part, character)
-
                             if visible then
-                                bestPart = part
-                                bestScreenDistance = screenDistance
+                                if preferredPart and part == preferredPart then
+                                    preferredPartFound = true
+                                elseif screenDistance < bestScreenDistance then
+                                    bestPart = part
+                                    bestScreenDistance = screenDistance
+                                end
                             end
                         end
                     end
@@ -793,9 +815,8 @@ local function acquireTarget(settings, camera, center)
         end
     end
 
-    return bestPart
+    return preferredPartFound and preferredPart or bestPart
 end
-
 local function isFocused()
     if type(isrbxactive) ~= "function" then
         return true
@@ -904,12 +925,17 @@ end
 local function rewriteSilentFireArgs(args, camera)
     local hookState = env.__PIRUKISX_SILENT_HOOK
     local settings = hookState and hookState.config
-    if type(settings) ~= "table"
-        or not settings.SilentEnabled
-        or not camera
-        or typeof(args[1]) ~= "Vector3"
-    then
+    if type(settings) ~= "table" or not settings.SilentEnabled then
         return nil
+    end
+    if not camera then
+        return nil, "Câmera indisponível no momento do disparo."
+    end
+    if not isFocused() then
+        return nil
+    end
+    if typeof(args[1]) ~= "Vector3" then
+        return nil, "Formato Fire inesperado: argumento 1 não é Vector3."
     end
 
     local center = camera.ViewportSize * 0.5
@@ -920,7 +946,7 @@ local function rewriteSilentFireArgs(args, camera)
         args[1]
     )
     if not targetCharacter or not targetPart then
-        return nil
+        return nil, "Nenhum alvo dentro do FOV, distância ou filtros atuais."
     end
 
     local targetPosition = targetPart.Position
@@ -940,10 +966,10 @@ local function rewriteSilentFireArgs(args, camera)
         args[12] = cameraDirection
         args[13] = targetPosition
         args.n = math.max(args.n, 13)
-        return args
+        return args, nil, targetCharacter
     end
 
-    return table.pack(
+    local rewritten = table.pack(
         args[1],
         direction,
         targetCharacter,
@@ -958,6 +984,7 @@ local function rewriteSilentFireArgs(args, camera)
         cameraDirection,
         targetPosition
     )
+    return rewritten, nil, targetCharacter
 end
 
 local function handleSilentFire(oldOut, callback, remote, ...)
@@ -966,47 +993,56 @@ local function handleSilentFire(oldOut, callback, remote, ...)
         return oldOut(callback, remote, table.unpack(args, 1, args.n))
     end
 
-    if remote ~= FireRemote or not FireRemote then
+    local currentFireRemote = resolveFireRemote()
+    FireRemote = currentFireRemote
+    local hookState = env.__PIRUKISX_SILENT_HOOK
+    local settings = hookState and hookState.config
+    if not currentFireRemote
+        or remote ~= currentFireRemote
+        or type(settings) ~= "table"
+        or not settings.SilentEnabled
+    then
         return passThrough()
     end
 
-    local ok, rewritten = pcall(rewriteSilentFireArgs, args, Workspace.CurrentCamera)
-    if not ok or not rewritten then
+    local ok, rewritten, reason, targetCharacter = pcall(
+        rewriteSilentFireArgs,
+        args,
+        Workspace.CurrentCamera
+    )
+    if not ok then
+        setSilentStatus("Erro no hook Fire: " .. tostring(rewritten), RED)
+        return passThrough()
+    end
+    if not rewritten then
+        if reason then
+            setSilentStatus(reason, RED)
+        end
         return passThrough()
     end
 
+    setSilentStatus(
+        "Disparo redirecionado para " .. (targetCharacter and targetCharacter.Name or "alvo"),
+        GREEN
+    )
     return oldOut(callback, remote, table.unpack(rewritten, 1, rewritten.n))
 end
 
 local function installSilentHook()
-    if not FireRemote then
-        if silentAimStatus then
-            silentAimStatus.Text = "Silent Aim indisponível: Remotes.Fire não encontrado."
-            silentAimStatus.TextColor3 = RED
-        end
-        return
-    end
-
     if type(getgc) ~= "function" then
-        if silentAimStatus then
-            silentAimStatus.Text = "Silent Aim indisponível: API getgc não encontrada."
-            silentAimStatus.TextColor3 = RED
-        end
+        setSilentStatus("Silent Aim indisponível: getgc não existe neste runtime.", RED)
         return
     end
 
-    local gcOk, gcObjects = pcall(getgc, true)
-    if not gcOk or type(gcObjects) ~= "table" then
-        if silentAimStatus then
-            silentAimStatus.Text = "Silent Aim indisponível: falha ao enumerar objetos."
-            silentAimStatus.TextColor3 = RED
-        end
-        return
+    local previousState = env.__PIRUKISX_SILENT_HOOK
+    if previousState and type(previousState.restore) == "function" then
+        pcall(previousState.restore)
     end
 
     local hookState = {
         config = config,
         hooks = {},
+        seen = {},
     }
 
     hookState.restore = function()
@@ -1018,52 +1054,99 @@ local function installSilentHook()
             end
         end
         table.clear(hookState.hooks)
+        table.clear(hookState.seen)
     end
     env.__PIRUKISX_SILENT_HOOK = hookState
 
-    local seen = {}
-    for _, object in ipairs(gcObjects) do
-        if type(object) == "table" and not seen[object] then
-            seen[object] = true
+    local attempts = 0
+    local maximumAttempts = 12
+    local lastScanError
 
-            local outFunction = rawget(object, "Out")
-            local inFunction = rawget(object, "In")
-            local wrapFunction = rawget(object, "Wrap")
-            if type(outFunction) == "function"
-                and outFunction == inFunction
-                and type(wrapFunction) == "function"
-            then
-                local original = outFunction
-                local wrapper = function(callback, remote, ...)
-                    return handleSilentFire(original, callback, remote, ...)
-                end
-                local assigned = pcall(function()
-                    object.Out = wrapper
-                end)
+    local function scan()
+        if not running or env.__PIRUKISX_SILENT_HOOK ~= hookState then
+            return
+        end
 
-                if assigned then
-                    table.insert(hookState.hooks, {
-                        container = object,
-                        original = original,
-                        wrapper = wrapper,
-                    })
+        attempts += 1
+        FireRemote = resolveFireRemote()
+
+        if FireRemote then
+            local gcOk, gcObjects = pcall(getgc, true)
+            if gcOk and type(gcObjects) == "table" then
+                for _, object in ipairs(gcObjects) do
+                    if type(object) == "table" and not hookState.seen[object] then
+                        local outFunction = rawget(object, "Out")
+                        local inFunction = rawget(object, "In")
+                        local wrapFunction = rawget(object, "Wrap")
+                        if type(outFunction) == "function"
+                            and outFunction == inFunction
+                            and type(wrapFunction) == "function"
+                        then
+                            local original = outFunction
+                            local wrapper = function(callback, remote, ...)
+                                return handleSilentFire(original, callback, remote, ...)
+                            end
+                            local assigned, assignError = pcall(function()
+                                object.Out = wrapper
+                            end)
+
+                            if assigned then
+                                hookState.seen[object] = true
+                                table.insert(hookState.hooks, {
+                                    container = object,
+                                    original = original,
+                                    wrapper = wrapper,
+                                })
+                            else
+                                lastScanError = tostring(assignError)
+                            end
+                        end
+                    end
                 end
+            else
+                lastScanError = tostring(gcObjects)
+            end
+        end
+
+        local hookedCount = #hookState.hooks
+        if hookedCount > 0 then
+            setSilentStatus(
+                string.format("Hook localizado: %d adaptador(es). Aguardando disparo.", hookedCount),
+                GREEN
+            )
+        end
+
+        if attempts < maximumAttempts and (hookedCount == 0 or attempts < 4) then
+            if hookedCount == 0 then
+                if not FireRemote then
+                    setSilentStatus(
+                        string.format("Aguardando ReplicatedStorage.Remotes.Fire (%d/%d).", attempts, maximumAttempts),
+                        MUTED
+                    )
+                else
+                    setSilentStatus(
+                        string.format("Buscando adaptador Fire (%d/%d).", attempts, maximumAttempts),
+                        MUTED
+                    )
+                end
+            end
+            task.delay(0.5, scan)
+            return
+        end
+
+        if hookedCount == 0 then
+            if not FireRemote then
+                setSilentStatus("Silent Aim indisponível: Remotes.Fire não encontrado.", RED)
+            elseif lastScanError then
+                setSilentStatus("Falha ao localizar adaptador: " .. lastScanError, RED)
+            else
+                setSilentStatus("Adaptador Out/In/Wrap não encontrado após 12 buscas.", RED)
             end
         end
     end
 
-    local hookedCount = #hookState.hooks
-    if silentAimStatus then
-        if hookedCount > 0 then
-            silentAimStatus.Text = string.format("Silent Aim pronto: %d adaptador(es).", hookedCount)
-            silentAimStatus.TextColor3 = GREEN
-        else
-            silentAimStatus.Text = "Silent Aim indisponível: adaptador Fire não encontrado."
-            silentAimStatus.TextColor3 = RED
-        end
-    end
+    scan()
 end
-
 local function roundPixel(value)
     if value >= 0 then
         return math.floor(value + 0.5)
@@ -1071,8 +1154,20 @@ local function roundPixel(value)
     return math.ceil(value - 0.5)
 end
 
-local function updateAim(camera)
-    if not config.AimEnabled or not aimHeld or not isFocused() then
+local function updateAim(camera, deltaTime)
+    if not config.AimEnabled then
+        aimTargetPart = nil
+        setAimStatus("Aimbot desativado.", MUTED)
+        return
+    end
+    if not aimHeld then
+        aimTargetPart = nil
+        setAimStatus("Segure o botão direito para acompanhar.", MUTED)
+        return
+    end
+    if not isFocused() then
+        aimTargetPart = nil
+        setAimStatus("Aguardando o foco da janela Roblox.", MUTED)
         return
     end
 
@@ -1084,31 +1179,48 @@ local function updateAim(camera)
         TeamCheck = config.AimTeamCheck,
         WallCheck = config.AimVisibleCheck,
         Part = config.AimPart,
-    }, camera, center)
+    }, camera, center, aimTargetPart)
 
     if not part then
+        aimTargetPart = nil
+        setAimStatus("Nenhum alvo no FOV ou na distância definida.", MUTED)
         return
     end
 
-    local projected = camera:WorldToViewportPoint(part.Position)
-    if projected.Z <= 0 then
+    local projected, onScreen = camera:WorldToViewportPoint(part.Position)
+    if not onScreen or projected.Z <= 0 then
+        aimTargetPart = nil
+        setAimStatus("Alvo saiu da tela.", MUTED)
         return
     end
 
+    aimTargetPart = part
     local delta = Vector2.new(projected.X, projected.Y) - center
     local smooth = math.clamp(config.AimSmooth, 0, 100) / 100
-    local amount = 0.005 + ((1 - smooth) ^ 2) * 0.995
-
+    local amountAt60Hz = 0.005 + ((1 - smooth) ^ 2) * 0.995
+    local frameTime = math.clamp(deltaTime or (1 / 60), 0, 0.1)
+    local amount = 1 - ((1 - amountAt60Hz) ^ (frameTime * 60))
     local moveX = roundPixel(delta.X * amount)
     local moveY = roundPixel(delta.Y * amount)
 
     if moveX ~= 0 or moveY ~= 0 then
-        pcall(function()
+        local moved, moveError = pcall(function()
             Input.MoveMouse(moveX, moveY)
         end)
+        if not moved then
+            if not aimInputErrorReported then
+                warn("[PIRUKISX] Input.MoveMouse falhou: " .. tostring(moveError))
+                aimInputErrorReported = true
+            end
+            setAimStatus("Input.MoveMouse falhou: " .. tostring(moveError), RED)
+            return
+        end
+        aimInputErrorReported = false
     end
-end
 
+    local targetName = part.Parent and part.Parent.Name or part.Name
+    setAimStatus("Alvo travado: " .. targetName, GREEN)
+end
 stopSpinbot = function()
     local humanoid = spinbotState.humanoid
     if humanoid and humanoid.Parent and spinbotState.autoRotate ~= nil then
@@ -1243,7 +1355,7 @@ local function updateFrame(deltaTime)
         refreshPreviewVisuals()
     end
 
-    updateAim(camera)
+    updateAim(camera, deltaTime)
 end
 
 local function safeUpdateFrame(deltaTime)
@@ -1251,13 +1363,15 @@ local function safeUpdateFrame(deltaTime)
 
     if not ok then
         fovCircle.Visible = false
+        silentFovCircle.Visible = false
+        setAimStatus("Erro no frame: " .. tostring(err), RED)
 
         for _, objects in pairs(espObjects) do
             hideObjects(objects)
         end
 
         if not frameErrorReported then
-            warn("[PIRUKISX] Loop do ESP interrompido: " .. tostring(err))
+            warn("[PIRUKISX] Loop do frame interrompido: " .. tostring(err))
             frameErrorReported = true
         end
     else
@@ -2214,6 +2328,9 @@ addChoice(aimPage, "Parte do alvo", "AimPart", { "Head", "HumanoidRootPart", "Up
 addSlider(aimPage, "FOV", "AimFov", 30, 400, 5, " px")
 addSlider(aimPage, "Suavização (0 = instantânea)", "AimSmooth", 0, 100, 1, "%")
 addSlider(aimPage, "Distância máxima", "AimMaxDistance", 100, 3000, 50, " studs")
+aimStatus = makeLabel(aimPage, "Aimbot: aguardando botão direito.", 10, MUTED, Enum.Font.Gotham)
+aimStatus.Size = UDim2.new(1, -4, 0, 30)
+aimStatus.TextWrapped = true
 
 addSection(aimPage, "COR E CONTORNO DO FOV")
 addToggle(aimPage, "RGB dinâmico", "AimFovRainbow")
@@ -2699,6 +2816,8 @@ end)
 connect(UserInputService.InputEnded, function(input)
     if input.UserInputType == Enum.UserInputType.MouseButton2 then
         aimHeld = false
+        aimTargetPart = nil
+        setAimStatus("Segure o botão direito para acompanhar.", MUTED)
     end
 end)
 
