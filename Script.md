@@ -15,8 +15,14 @@ local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local HttpService = game:GetService("HttpService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
 
 local LocalPlayer = Players.LocalPlayer
+local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    or ReplicatedStorage:WaitForChild("Remotes", 8)
+local FireRemote = remotes
+    and (remotes:FindFirstChild("Fire") or remotes:WaitForChild("Fire", 8))
+    or nil
 local env = (type(getgenv) == "function" and getgenv()) or _G
 
 if type(env.__PIRUKISX_CLEANUP) == "function" then
@@ -55,6 +61,22 @@ local defaultConfig = {
     AimFovRainbowSpeed = 0.5,
     AimFovThickness = 1.5,
 
+    SilentEnabled = false,
+    SilentUseFov = true,
+    SilentShowFov = true,
+    SilentTeamCheck = true,
+    SilentVisibleCheck = false,
+    SilentIncludeDummies = true,
+    SilentPart = "Head",
+    SilentFov = 140,
+    SilentMaxDistance = 1500,
+    SilentFovColorR = 235,
+    SilentFovColorG = 42,
+    SilentFovColorB = 55,
+    SilentFovRainbow = false,
+    SilentFovRainbowSpeed = 0.5,
+    SilentFovThickness = 1.5,
+
     EspSkeletonThickness = 1.5,
     EspBoxThickness = 1.5,
     EspTracerThickness = 1.5,
@@ -84,6 +106,7 @@ local refreshPreviewVisuals
 local stopSpinbot
 local noRecoilClientState
 local noRecoilStatus
+local silentAimStatus
 local noRecoilBound = false
 local noRecoilLoading = false
 local spinbotState = {
@@ -205,7 +228,11 @@ local function cleanup()
     local hookState = env.__PIRUKISX_SILENT_HOOK
     if hookState then
         hookState.config = { SilentEnabled = false }
+        if type(hookState.restore) == "function" then
+            pcall(hookState.restore)
+        end
     end
+    env.__PIRUKISX_SILENT_HOOK = nil
 
     for _, connection in ipairs(connections) do
         pcall(function()
@@ -357,6 +384,12 @@ fovCircle.Color = RED
 fovCircle.Thickness = 1.5
 fovCircle.Filled = false
 fovCircle.Transparency = 0.9
+
+local silentFovCircle = makeDrawing("Circle")
+silentFovCircle.Color = RED
+silentFovCircle.Thickness = 1.5
+silentFovCircle.Filled = false
+silentFovCircle.Transparency = 0.9
 
 local function rgbColor(r, g, b)
     return Color3.fromRGB(
@@ -772,6 +805,265 @@ local function isFocused()
     return ok and active == true
 end
 
+local emptySilentGlass = {}
+
+local function hasSilentSpawnShield(character)
+    local shield = character:GetAttribute("SpawnShield")
+    return shield == true
+        or (type(shield) == "number" and Workspace:GetServerTimeNow() < shield)
+end
+
+local function getSilentDummiesFolder()
+    local folder = Workspace:FindFirstChild("Dummies")
+    if folder then
+        return folder
+    end
+
+    local testZone = Workspace:FindFirstChild("TestZone")
+    return testZone and testZone:FindFirstChild("Dummies") or nil
+end
+
+local function acquireSilentTarget(settings, camera, center, originOverride)
+    if not camera then
+        return nil
+    end
+
+    local localCharacter = LocalPlayer.Character
+    local localHead = localCharacter and localCharacter:FindFirstChild("Head")
+    local checkOrigin = originOverride
+        or (localHead and localHead.Position)
+        or camera.CFrame.Position
+    local bestCharacter = nil
+    local bestPart = nil
+    local bestScreenDistance = math.huge
+    local screenLimit = settings.SilentUseFov and settings.SilentFov or math.huge
+
+    local function consider(character, player)
+        if not character or not character:IsA("Model") or character == localCharacter then
+            return
+        end
+        if player == LocalPlayer or (player and isSameTeam(player, settings.SilentTeamCheck)) then
+            return
+        end
+        if player and player:GetAttribute("InTutorial") ~= nil then
+            return
+        end
+        if character:GetAttribute("InSafeZone") or hasSilentSpawnShield(character) then
+            return
+        end
+
+        local humanoid = getAliveHumanoid(character)
+        local root = getRoot(character)
+        local part = getAimPart(character, settings.SilentPart)
+        if not humanoid or not root or not part or not part:IsA("BasePart") then
+            return
+        end
+
+        if (root.Position - checkOrigin).Magnitude > settings.SilentMaxDistance then
+            return
+        end
+
+        local projected, onScreen = camera:WorldToViewportPoint(part.Position)
+        if not onScreen or projected.Z <= 0 then
+            return
+        end
+
+        local screenDistance = (
+            Vector2.new(projected.X, projected.Y) - center
+        ).Magnitude
+        if screenDistance > screenLimit or screenDistance >= bestScreenDistance then
+            return
+        end
+        if settings.SilentVisibleCheck and not isVisible(part, character) then
+            return
+        end
+
+        bestCharacter = character
+        bestPart = part
+        bestScreenDistance = screenDistance
+    end
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            consider(player.Character, player)
+        end
+    end
+
+    if settings.SilentIncludeDummies then
+        local dummies = getSilentDummiesFolder()
+        if dummies then
+            for _, model in ipairs(dummies:GetChildren()) do
+                consider(model, nil)
+            end
+        end
+    end
+
+    return bestCharacter, bestPart
+end
+
+local function rewriteSilentFireArgs(args, camera)
+    local hookState = env.__PIRUKISX_SILENT_HOOK
+    local settings = hookState and hookState.config
+    if type(settings) ~= "table"
+        or not settings.SilentEnabled
+        or not camera
+        or typeof(args[1]) ~= "Vector3"
+    then
+        return nil
+    end
+
+    local center = camera.ViewportSize * 0.5
+    local targetCharacter, targetPart = acquireSilentTarget(
+        settings,
+        camera,
+        center,
+        args[1]
+    )
+    if not targetCharacter or not targetPart then
+        return nil
+    end
+
+    local targetPosition = targetPart.Position
+    local delta = targetPosition - args[1]
+    local direction = delta:Dot(delta) > 0.0001 and delta.Unit or args[2]
+    local cameraOrigin = typeof(args[11]) == "Vector3"
+        and args[11]
+        or camera.CFrame.Position
+    local cameraDelta = targetPosition - cameraOrigin
+    local cameraDirection = cameraDelta:Dot(cameraDelta) > 0.0001
+        and cameraDelta.Unit
+        or direction
+
+    if typeof(args[3]) == "string" then
+        args[2] = direction
+        args[11] = cameraOrigin
+        args[12] = cameraDirection
+        args[13] = targetPosition
+        args.n = math.max(args.n, 13)
+        return args
+    end
+
+    return table.pack(
+        args[1],
+        direction,
+        targetCharacter,
+        targetPart.Name,
+        targetPosition,
+        nil,
+        emptySilentGlass,
+        nil,
+        args[9],
+        args[10],
+        cameraOrigin,
+        cameraDirection,
+        targetPosition
+    )
+end
+
+local function handleSilentFire(oldOut, callback, remote, ...)
+    local args = table.pack(...)
+    local function passThrough()
+        return oldOut(callback, remote, table.unpack(args, 1, args.n))
+    end
+
+    if remote ~= FireRemote or not FireRemote then
+        return passThrough()
+    end
+
+    local ok, rewritten = pcall(rewriteSilentFireArgs, args, Workspace.CurrentCamera)
+    if not ok or not rewritten then
+        return passThrough()
+    end
+
+    return oldOut(callback, remote, table.unpack(rewritten, 1, rewritten.n))
+end
+
+local function installSilentHook()
+    if not FireRemote then
+        if silentAimStatus then
+            silentAimStatus.Text = "Silent Aim indisponível: Remotes.Fire não encontrado."
+            silentAimStatus.TextColor3 = RED
+        end
+        return
+    end
+
+    if type(getgc) ~= "function" then
+        if silentAimStatus then
+            silentAimStatus.Text = "Silent Aim indisponível: API getgc não encontrada."
+            silentAimStatus.TextColor3 = RED
+        end
+        return
+    end
+
+    local gcOk, gcObjects = pcall(getgc, true)
+    if not gcOk or type(gcObjects) ~= "table" then
+        if silentAimStatus then
+            silentAimStatus.Text = "Silent Aim indisponível: falha ao enumerar objetos."
+            silentAimStatus.TextColor3 = RED
+        end
+        return
+    end
+
+    local hookState = {
+        config = config,
+        hooks = {},
+    }
+
+    hookState.restore = function()
+        for _, hook in ipairs(hookState.hooks) do
+            if rawget(hook.container, "Out") == hook.wrapper then
+                pcall(function()
+                    hook.container.Out = hook.original
+                end)
+            end
+        end
+        table.clear(hookState.hooks)
+    end
+    env.__PIRUKISX_SILENT_HOOK = hookState
+
+    local seen = {}
+    for _, object in ipairs(gcObjects) do
+        if type(object) == "table" and not seen[object] then
+            seen[object] = true
+
+            local outFunction = rawget(object, "Out")
+            local inFunction = rawget(object, "In")
+            local wrapFunction = rawget(object, "Wrap")
+            if type(outFunction) == "function"
+                and outFunction == inFunction
+                and type(wrapFunction) == "function"
+            then
+                local original = outFunction
+                local wrapper = function(callback, remote, ...)
+                    return handleSilentFire(original, callback, remote, ...)
+                end
+                local assigned = pcall(function()
+                    object.Out = wrapper
+                end)
+
+                if assigned then
+                    table.insert(hookState.hooks, {
+                        container = object,
+                        original = original,
+                        wrapper = wrapper,
+                    })
+                end
+            end
+        end
+    end
+
+    local hookedCount = #hookState.hooks
+    if silentAimStatus then
+        if hookedCount > 0 then
+            silentAimStatus.Text = string.format("Silent Aim pronto: %d adaptador(es).", hookedCount)
+            silentAimStatus.TextColor3 = GREEN
+        else
+            silentAimStatus.Text = "Silent Aim indisponível: adaptador Fire não encontrado."
+            silentAimStatus.TextColor3 = RED
+        end
+    end
+end
+
 local function roundPixel(value)
     if value >= 0 then
         return math.floor(value + 0.5)
@@ -885,6 +1177,7 @@ local function updateFrame(deltaTime)
     local camera = workspace.CurrentCamera
     if not camera then
         fovCircle.Visible = false
+        silentFovCircle.Visible = false
 
         for _, objects in pairs(espObjects) do
             hideObjects(objects)
@@ -902,6 +1195,16 @@ local function updateFrame(deltaTime)
         or rgbColor(config.AimFovColorR, config.AimFovColorG, config.AimFovColorB)
     fovCircle.Thickness = config.AimFovThickness
     fovCircle.Visible = config.AimEnabled and config.AimShowFov
+
+    silentFovCircle.Position = center
+    silentFovCircle.Radius = config.SilentFov
+    silentFovCircle.Color = config.SilentFovRainbow
+        and Color3.fromHSV((time() * math.clamp(config.SilentFovRainbowSpeed, 0.1, 2)) % 1, 1, 1)
+        or rgbColor(config.SilentFovColorR, config.SilentFovColorG, config.SilentFovColorB)
+    silentFovCircle.Thickness = config.SilentFovThickness
+    silentFovCircle.Visible = config.SilentEnabled
+        and config.SilentUseFov
+        and config.SilentShowFov
 
     local localCharacter = LocalPlayer.Character
     local localHumanoid = getAliveHumanoid(localCharacter)
@@ -1268,7 +1571,7 @@ navHeading.Size = UDim2.new(1, -32, 0, 22)
 local tabList = makeInstance("Frame", {
     Name = "TabList",
     Position = UDim2.fromOffset(8, 86),
-    Size = UDim2.new(1, -16, 0, 190),
+    Size = UDim2.new(1, -16, 0, 220),
     BackgroundTransparency = 1,
 }, sidebar)
 makeInstance("UIListLayout", {
@@ -1920,6 +2223,36 @@ addSlider(aimPage, "Vermelho", "AimFovColorR", 0, 255, 1)
 addSlider(aimPage, "Verde", "AimFovColorG", 0, 255, 1)
 addSlider(aimPage, "Azul", "AimFovColorB", 0, 255, 1)
 
+local silentPage = makePage("SILENT")
+addSection(silentPage, "SILENT AIM  /  DISPARO")
+addToggle(silentPage, "Silent Aim ativado", "SilentEnabled", "Redireciona o disparo para o alvo selecionado.")
+addToggle(silentPage, "Limitar pelo FOV", "SilentUseFov")
+addToggle(silentPage, "Círculo de FOV", "SilentShowFov")
+addToggle(silentPage, "Ignorar aliados", "SilentTeamCheck")
+addToggle(silentPage, "Checagem de visibilidade", "SilentVisibleCheck")
+addToggle(silentPage, "Incluir dummies", "SilentIncludeDummies")
+addChoice(silentPage, "Parte do alvo", "SilentPart", { "Head", "HumanoidRootPart", "UpperTorso" })
+addSlider(silentPage, "FOV", "SilentFov", 30, 400, 5, " px")
+addSlider(silentPage, "Distância máxima", "SilentMaxDistance", 100, 3000, 50, " studs")
+local silentAimNote = makeLabel(
+    silentPage,
+    "A direção é ajustada no disparo; suavização do cursor não se aplica.",
+    10,
+    MUTED,
+    Enum.Font.Gotham
+)
+silentAimNote.Size = UDim2.new(1, -4, 0, 30)
+addSection(silentPage, "COR E CONTORNO DO FOV")
+addToggle(silentPage, "RGB dinâmico", "SilentFovRainbow")
+addSlider(silentPage, "Velocidade RGB", "SilentFovRainbowSpeed", 0.1, 2, 0.1, "x")
+addSlider(silentPage, "Espessura do FOV", "SilentFovThickness", 1, 5, 0.5, " px")
+addSlider(silentPage, "Vermelho", "SilentFovColorR", 0, 255, 1)
+addSlider(silentPage, "Verde", "SilentFovColorG", 0, 255, 1)
+addSlider(silentPage, "Azul", "SilentFovColorB", 0, 255, 1)
+silentAimStatus = makeLabel(silentPage, "Silent Aim: aguardando hook.", 10, MUTED, Enum.Font.Gotham)
+silentAimStatus.Size = UDim2.new(1, -4, 0, 30)
+silentAimStatus.TextWrapped = true
+
 local miscPage = makePage("MISC")
 addSection(miscPage, "MISC  /  MOVIMENTO")
 addToggle(miscPage, "Spinbot", "SpinbotEnabled", "Gira o personagem enquanto estiver ativado.")
@@ -2005,6 +2338,13 @@ local numericRanges = {
     AimFovColorB = { 0, 255 },
     AimFovRainbowSpeed = { 0.1, 2 },
     AimFovThickness = { 1, 5 },
+    SilentFov = { 30, 400 },
+    SilentMaxDistance = { 100, 3000 },
+    SilentFovColorR = { 0, 255 },
+    SilentFovColorG = { 0, 255 },
+    SilentFovColorB = { 0, 255 },
+    SilentFovRainbowSpeed = { 0.1, 2 },
+    SilentFovThickness = { 1, 5 },
     EspSkeletonThickness = { 1, 5 },
     EspBoxThickness = { 1, 5 },
     EspTracerThickness = { 1, 5 },
@@ -2105,7 +2445,7 @@ local function validateConfig(decoded)
             end
 
             validated[key] = value
-        elseif key == "AimPart" then
+        elseif key == "AimPart" or key == "SilentPart" then
             if not validPartNames[value] then
                 return nil, "Parte inválida no campo " .. key .. "."
             end
@@ -2261,6 +2601,7 @@ local function selectTab(name)
     local labels = {
         ESP = "◉   Wallhack  /  Players",
         AIM = "◈   Aim Assistance  /  Aimbot",
+        SILENT = "◈   Silent Aim  /  Fire",
         MISC = "⚙   Misc  /  Movement",
         CONFIG = "⚙   Settings  /  Configs",
     }
@@ -2268,10 +2609,11 @@ local function selectTab(name)
     previewTitle.Text = name == "CONFIG" and "CONFIGURATION" or "PLAYER PREVIEW"
 end
 
-for index, name in ipairs({ "ESP", "AIM", "MISC", "CONFIG" }) do
+for index, name in ipairs({ "ESP", "AIM", "SILENT", "MISC", "CONFIG" }) do
     local labels = {
         ESP = "◉   Players",
         AIM = "◈   Aimbot",
+        SILENT = "◈   Silent Aim",
         MISC = "⚙   Misc",
         CONFIG = "⚙   Configs",
     }
@@ -2361,3 +2703,4 @@ connect(UserInputService.InputEnded, function(input)
 end)
 
 gui.Enabled = true
+installSilentHook()
