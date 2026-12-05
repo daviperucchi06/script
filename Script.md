@@ -18,14 +18,12 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Workspace = game:GetService("Workspace")
 
 local LocalPlayer = Players.LocalPlayer
-local FireRemote
 
 local function resolveFireRemote()
     local remotes = ReplicatedStorage:FindFirstChild("Remotes")
     return remotes and remotes:FindFirstChild("Fire") or nil
 end
 
-FireRemote = resolveFireRemote()
 local env = (type(getgenv) == "function" and getgenv()) or _G
 
 if type(env.__PIRUKISX_CLEANUP) == "function" then
@@ -95,6 +93,7 @@ local config = table.clone(defaultConfig)
 
 local running = true
 local aimHeld = false
+local lastPrimaryClick = -math.huge
 local uiVisible = true
 local connections = {}
 local drawings = {}
@@ -145,6 +144,13 @@ local function setSilentStatus(message, color)
         silentAimStatus.TextColor3 = color
     end
 end
+
+table.insert(connections, UserInputService.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        lastPrimaryClick = os.clock()
+        setSilentStatus("Clique detectado; observando chamadas por 3 s.", MUTED)
+    end
+end))
 
 local R15_BONES = {
     { "Head", "UpperTorso" },
@@ -926,16 +932,20 @@ local function rewriteSilentFireArgs(args, camera)
     local hookState = env.__PIRUKISX_SILENT_HOOK
     local settings = hookState and hookState.config
     if type(settings) ~= "table" or not settings.SilentEnabled then
-        return nil
+        return nil, "Silent Aim desativado: ative a opção na aba SILENT."
     end
     if not camera then
         return nil, "Câmera indisponível no momento do disparo."
     end
     if not isFocused() then
-        return nil
+        return nil, "Janela do Roblox sem foco no momento do disparo."
     end
     if typeof(args[1]) ~= "Vector3" then
-        return nil, "Formato Fire inesperado: argumento 1 não é Vector3."
+        return nil, "Formato Fire inesperado: arg1="
+            .. typeof(args[1])
+            .. "; argumentos="
+            .. tostring(args.n or #args)
+            .. "."
     end
 
     local center = camera.ViewportSize * 0.5
@@ -987,165 +997,181 @@ local function rewriteSilentFireArgs(args, camera)
     return rewritten, nil, targetCharacter
 end
 
-local function handleSilentFire(oldOut, callback, remote, ...)
-    local args = table.pack(...)
-    local function passThrough()
-        return oldOut(callback, remote, table.unpack(args, 1, args.n))
-    end
-
-    local currentFireRemote = resolveFireRemote()
-    FireRemote = currentFireRemote
-    local hookState = env.__PIRUKISX_SILENT_HOOK
-    local settings = hookState and hookState.config
-    if not currentFireRemote
-        or remote ~= currentFireRemote
-        or type(settings) ~= "table"
-        or not settings.SilentEnabled
-    then
-        return passThrough()
-    end
-
-    local ok, rewritten, reason, targetCharacter = pcall(
-        rewriteSilentFireArgs,
-        args,
-        Workspace.CurrentCamera
-    )
-    if not ok then
-        setSilentStatus("Erro no hook Fire: " .. tostring(rewritten), RED)
-        return passThrough()
-    end
-    if not rewritten then
-        if reason then
-            setSilentStatus(reason, RED)
-        end
-        return passThrough()
-    end
-
-    setSilentStatus(
-        "Disparo redirecionado para " .. (targetCharacter and targetCharacter.Name or "alvo"),
-        GREEN
-    )
-    return oldOut(callback, remote, table.unpack(rewritten, 1, rewritten.n))
-end
-
 local function installSilentHook()
-    if type(getgc) ~= "function" then
-        setSilentStatus("Silent Aim indisponível: getgc não existe neste runtime.", RED)
+    local requiredApis = {
+        getrawmetatable = getrawmetatable,
+        getnamecallmethod = getnamecallmethod,
+        setreadonly = setreadonly,
+    }
+    for apiName, api in pairs(requiredApis) do
+        if type(api) ~= "function" then
+            setSilentStatus("Silent Aim indisponível: API " .. apiName .. " não encontrada.", RED)
+            return
+        end
+    end
+
+    local remote = resolveFireRemote()
+    if not remote then
+        setSilentStatus("Silent Aim indisponível: ReplicatedStorage.Remotes.Fire não encontrado.", RED)
+        return
+    end
+
+    local methodName
+    if remote:IsA("RemoteEvent") then
+        methodName = "FireServer"
+    elseif remote:IsA("RemoteFunction") then
+        methodName = "InvokeServer"
+    else
+        setSilentStatus(
+            "Silent Aim indisponível: Remotes.Fire é " .. remote.ClassName .. ", não um remote de servidor.",
+            RED
+        )
+        return
+    end
+
+    local metaOk, gameMetatable = pcall(getrawmetatable, game)
+    if not metaOk or type(gameMetatable) ~= "table" then
+        setSilentStatus("Silent Aim indisponível: metatable do jogo inacessível.", RED)
         return
     end
 
     local previousState = env.__PIRUKISX_SILENT_HOOK
     if previousState and type(previousState.restore) == "function" then
         pcall(previousState.restore)
+        if rawget(gameMetatable, "__namecall") == previousState.wrapper then
+            setSilentStatus("Silent Aim indisponível: o hook anterior não pôde ser removido.", RED)
+            return
+        end
+    end
+
+    local originalNamecall = rawget(gameMetatable, "__namecall")
+    if type(originalNamecall) ~= "function" then
+        setSilentStatus("Silent Aim indisponível: __namecall original não encontrado.", RED)
+        return
     end
 
     local hookState = {
         config = config,
-        hooks = {},
-        seen = {},
+        remote = remote,
+        methodName = methodName,
+        metatable = gameMetatable,
+        originalNamecall = originalNamecall,
+        wrapper = nil,
     }
 
-    hookState.restore = function()
-        for _, hook in ipairs(hookState.hooks) do
-            if rawget(hook.container, "Out") == hook.wrapper then
-                pcall(function()
-                    hook.container.Out = hook.original
-                end)
-            end
+    local function restoreNamecall()
+        local current = rawget(gameMetatable, "__namecall")
+        if current ~= hookState.wrapper then
+            return
         end
-        table.clear(hookState.hooks)
-        table.clear(hookState.seen)
+
+        pcall(setreadonly, gameMetatable, false)
+        pcall(rawset, gameMetatable, "__namecall", originalNamecall)
+        pcall(setreadonly, gameMetatable, true)
     end
+    hookState.restore = restoreNamecall
     env.__PIRUKISX_SILENT_HOOK = hookState
 
-    local attempts = 0
-    local maximumAttempts = 12
-    local lastScanError
-
-    local function scan()
-        if not running or env.__PIRUKISX_SILENT_HOOK ~= hookState then
-            return
+    local closureFactory = type(newcclosure) == "function"
+        and newcclosure
+        or function(callback)
+            return callback
         end
 
-        attempts += 1
-        FireRemote = resolveFireRemote()
-
-        if FireRemote then
-            local gcOk, gcObjects = pcall(getgc, true)
-            if gcOk and type(gcObjects) == "table" then
-                for _, object in ipairs(gcObjects) do
-                    if type(object) == "table" and not hookState.seen[object] then
-                        local outFunction = rawget(object, "Out")
-                        local inFunction = rawget(object, "In")
-                        local wrapFunction = rawget(object, "Wrap")
-                        if type(outFunction) == "function"
-                            and outFunction == inFunction
-                            and type(wrapFunction) == "function"
-                        then
-                            local original = outFunction
-                            local wrapper = function(callback, remote, ...)
-                                return handleSilentFire(original, callback, remote, ...)
-                            end
-                            local assigned, assignError = pcall(function()
-                                object.Out = wrapper
-                            end)
-
-                            if assigned then
-                                hookState.seen[object] = true
-                                table.insert(hookState.hooks, {
-                                    container = object,
-                                    original = original,
-                                    wrapper = wrapper,
-                                })
-                            else
-                                lastScanError = tostring(assignError)
-                            end
-                        end
-                    end
+    local wrapperOk, wrapperOrError = pcall(function()
+        return closureFactory(function(self, ...)
+            local methodOk, currentMethod = pcall(getnamecallmethod)
+            local isRemoteCall = currentMethod == "FireServer" or currentMethod == "InvokeServer"
+            if methodOk
+                and isRemoteCall
+                and os.clock() - lastPrimaryClick <= 3
+                and typeof(self) == "Instance"
+            then
+                local observedArgs = table.pack(...)
+                local argumentTypes = {}
+                for index = 1, math.min(observedArgs.n, 6) do
+                    argumentTypes[index] = typeof(observedArgs[index])
                 end
-            else
-                lastScanError = tostring(gcObjects)
+                local remotePathOk, remotePath = pcall(function()
+                    return self:GetFullName()
+                end)
+                setSilentStatus(
+                    "Clique: "
+                        .. (remotePathOk and remotePath or self.Name)
+                        .. " ["
+                        .. self.ClassName
+                        .. "]"
+                        .. "."
+                        .. currentMethod
+                        .. " args="
+                        .. tostring(observedArgs.n)
+                        .. " ["
+                        .. table.concat(argumentTypes, ", ")
+                        .. "]",
+                    MUTED
+                )
             end
-        end
 
-        local hookedCount = #hookState.hooks
-        if hookedCount > 0 then
-            setSilentStatus(
-                string.format("Hook localizado: %d adaptador(es). Aguardando disparo.", hookedCount),
-                GREEN
-            )
-        end
+            if methodOk
+                and self == hookState.remote
+                and currentMethod == hookState.methodName
+            then
+                local args = table.pack(...)
+                local rewriteOk, rewritten, reason, targetCharacter = pcall(
+                    rewriteSilentFireArgs,
+                    args,
+                    Workspace.CurrentCamera
+                )
 
-        if attempts < maximumAttempts and (hookedCount == 0 or attempts < 4) then
-            if hookedCount == 0 then
-                if not FireRemote then
+                if not rewriteOk then
+                    setSilentStatus("Erro no hook Fire: " .. tostring(rewritten), RED)
+                elseif rewritten then
                     setSilentStatus(
-                        string.format("Aguardando ReplicatedStorage.Remotes.Fire (%d/%d).", attempts, maximumAttempts),
-                        MUTED
+                        "Disparo redirecionado para "
+                            .. (targetCharacter and targetCharacter.Name or "alvo"),
+                        GREEN
                     )
-                else
-                    setSilentStatus(
-                        string.format("Buscando adaptador Fire (%d/%d).", attempts, maximumAttempts),
-                        MUTED
+                    return originalNamecall(
+                        self,
+                        table.unpack(rewritten, 1, rewritten.n)
                     )
+                elseif reason then
+                    setSilentStatus(reason, RED)
                 end
             end
-            task.delay(0.5, scan)
-            return
-        end
 
-        if hookedCount == 0 then
-            if not FireRemote then
-                setSilentStatus("Silent Aim indisponível: Remotes.Fire não encontrado.", RED)
-            elseif lastScanError then
-                setSilentStatus("Falha ao localizar adaptador: " .. lastScanError, RED)
-            else
-                setSilentStatus("Adaptador Out/In/Wrap não encontrado após 12 buscas.", RED)
-            end
-        end
+            return originalNamecall(self, ...)
+        end)
+    end)
+
+    if not wrapperOk or type(wrapperOrError) ~= "function" then
+        env.__PIRUKISX_SILENT_HOOK = nil
+        setSilentStatus("Silent Aim indisponível: falha ao criar o hook.", RED)
+        return
+    end
+    hookState.wrapper = wrapperOrError
+
+    local unlocked, unlockError = pcall(setreadonly, gameMetatable, false)
+    if not unlocked then
+        env.__PIRUKISX_SILENT_HOOK = nil
+        setSilentStatus("Silent Aim indisponível: setreadonly falhou: " .. tostring(unlockError), RED)
+        return
     end
 
-    scan()
+    local assigned, assignError = pcall(rawset, gameMetatable, "__namecall", hookState.wrapper)
+    local relocked, relockError = pcall(setreadonly, gameMetatable, true)
+    if not assigned or not relocked then
+        restoreNamecall()
+        env.__PIRUKISX_SILENT_HOOK = nil
+        local reason = not assigned and assignError or relockError
+        setSilentStatus("Silent Aim indisponível: instalação do hook falhou: " .. tostring(reason), RED)
+        return
+    end
+
+    setSilentStatus(
+        "Hook v4 ativo. Clique para capturar o remote do disparo.",
+        GREEN
+    )
 end
 local function roundPixel(value)
     if value >= 0 then
@@ -2342,6 +2368,9 @@ addSlider(aimPage, "Azul", "AimFovColorB", 0, 255, 1)
 
 local silentPage = makePage("SILENT")
 addSection(silentPage, "SILENT AIM  /  DISPARO")
+silentAimStatus = makeLabel(silentPage, "Silent Aim: aguardando hook.", 10, MUTED, Enum.Font.Gotham)
+silentAimStatus.Size = UDim2.new(1, -4, 0, 30)
+silentAimStatus.TextWrapped = true
 addToggle(silentPage, "Silent Aim ativado", "SilentEnabled", "Redireciona o disparo para o alvo selecionado.")
 addToggle(silentPage, "Limitar pelo FOV", "SilentUseFov")
 addToggle(silentPage, "Círculo de FOV", "SilentShowFov")
@@ -2366,9 +2395,6 @@ addSlider(silentPage, "Espessura do FOV", "SilentFovThickness", 1, 5, 0.5, " px"
 addSlider(silentPage, "Vermelho", "SilentFovColorR", 0, 255, 1)
 addSlider(silentPage, "Verde", "SilentFovColorG", 0, 255, 1)
 addSlider(silentPage, "Azul", "SilentFovColorB", 0, 255, 1)
-silentAimStatus = makeLabel(silentPage, "Silent Aim: aguardando hook.", 10, MUTED, Enum.Font.Gotham)
-silentAimStatus.Size = UDim2.new(1, -4, 0, 30)
-silentAimStatus.TextWrapped = true
 
 local miscPage = makePage("MISC")
 addSection(miscPage, "MISC  /  MOVIMENTO")
